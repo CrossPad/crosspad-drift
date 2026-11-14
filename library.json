@@ -1,0 +1,17 @@
+{
+    "name": "crosspad-drift",
+    "version": "0.1.0",
+    "license": "GPL-3.0-or-later",
+    "description": "An ambient machine that plays itself: sixteen synthesised layers on the pads, all in key",
+    "keywords": [
+        "crosspad",
+        "ambient",
+        "generative",
+        "lvgl",
+        "audio"
+    ],
+    "dependencies": {
+        "crosspad-core": ">=2.47.0,<3.0.0",
+        "crosspad-gui": ">=2.0.0,<3.0.0"
+    }
+}
