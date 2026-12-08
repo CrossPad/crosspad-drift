@@ -87,3 +87,8 @@ void cp_drift_seed_done(bool ok, bool from_mic);
 bool cp_drift_recording(void);
 /// The REC key's state after a failed start (no card).
 void cp_drift_rec_failed(void);
+/// The take's file is closed. @p saved: it was stopped and is whole (the
+/// screen says Saved only now); false: a write was refused mid-take (card
+/// full or pulled) and it ends there, @p seconds long -- REC goes off and
+/// the screen keeps saying so until REC is pressed again.
+void cp_drift_rec_ended(bool saved, uint32_t seconds);
