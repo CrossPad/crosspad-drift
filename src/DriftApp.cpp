@@ -7,18 +7,14 @@
 //
 // The pads toggle a layer from their own task, straight into the engine's
 // atomics. The screen, the pad LEDs and the visual follow from timers; REC
-// writes to the card from a thread of its own, never the LVGL thread.
+// writes to the card from a thread of its own (DriftRec), never the LVGL
+// thread.
 
-#include <pthread.h>
-#include <unistd.h>
-
-#include <atomic>
 #include <cstdio>
 #include <memory>
 
 #include <crosspad/app/AppRegistrar.hpp>
 #include <crosspad/audio/IFxBus.hpp>
-#include <crosspad/audio/WavWriter.hpp>
 #include <crosspad/led/RgbColor.hpp>
 #include <crosspad/pad/IPadLogicHandler.hpp>
 #include <crosspad/pad/PadManager.hpp>
@@ -35,6 +31,7 @@
 #include "lvgl.h"
 
 #include "DriftEngine.hpp"
+#include "DriftRec.hpp"
 #include "DriftUi.hpp"
 
 namespace {
@@ -115,74 +112,35 @@ void restore()
     cp_drift_set_state(&st);
 }
 
-/* ── REC: a thread drains the engine's ring into a WAV on the card ───── */
+/* ── REC: drift::TakeWriter's thread drains the engine's ring into a WAV ─ */
 
-enum class RecState : uint8_t { Idle, Running, Stopping, Failed };
-std::atomic<RecState> s_rec{RecState::Idle};
-uint32_t s_recRate = 44100;
+drift::TakeWriter s_take;
+constexpr uint32_t kCloseTakeMs = 4000;        // the most a restart or a power off waits for the file to close
 
-void* recThread(void*)
+/* The writer's thread: the next free drift_NNN.wav on the card. */
+bool nextTakePath(char* path, size_t size)
 {
     crosspad::IFileSystem* fs = crosspad::getPlatformServices().fileSystem;
-    if (fs) {
-        fs->makeDir("/sdcard/crosspad");
-        fs->makeDir(kRecDir);
-    }
-    char path[64] = "";
+    if (!fs) return false;
+    fs->makeDir("/sdcard/crosspad");
+    fs->makeDir(kRecDir);
     for (int i = 1; i < 1000; ++i) {
-        std::snprintf(path, sizeof path, "%s/drift_%03d.wav", kRecDir, i);
-        if (!fs || fs->stat(path, nullptr) == crosspad::FsStat::Missing) break;
+        std::snprintf(path, size, "%s/drift_%03d.wav", kRecDir, i);
+        if (fs->stat(path, nullptr) == crosspad::FsStat::Missing) return true;
     }
-    crosspad::WavWriter wav;
-    constexpr uint32_t kChunk = 2048;
-    std::unique_ptr<int16_t[]> buf(new (std::nothrow) int16_t[kChunk * 2]);
-    if (!buf || !wav.open(path, s_recRate, 2)) {
-        s_engine.setRecording(false);
-        s_rec.store(RecState::Failed);
-        return nullptr;
-    }
-    for (;;) {
-        const uint32_t got = s_engine.readRecording(buf.get(), kChunk);
-        if (got) {
-            if (!wav.write(buf.get(), got)) break;
-            continue;
-        }
-        if (s_rec.load() == RecState::Stopping) break;
-        usleep(20000);
-    }
-    wav.close();
-    s_rec.store(RecState::Idle);
-    return nullptr;
+    return false;                              // 999 takes: none is written over
 }
 
 void recStart()
 {
-    if (s_rec.load() != RecState::Idle) {
-        cp_drift_rec_failed();
-        return;
-    }
-    s_recRate = s_engine.sampleRate() ? s_engine.sampleRate() : 44100;
-    s_rec.store(RecState::Running);
-    s_engine.setRecording(true);
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 6144);           // stdio + FATFS
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    if (pthread_create(&t, &attr, recThread, nullptr) != 0) {
-        s_engine.setRecording(false);
-        s_rec.store(RecState::Idle);
-        cp_drift_rec_failed();
-    }
-    pthread_attr_destroy(&attr);
+    if (!s_take.start(s_engine, nextTakePath)) cp_drift_rec_failed();
 }
 
-void recStop()
-{
-    s_engine.setRecording(false);
-    RecState r = RecState::Running;
-    s_rec.compare_exchange_strong(r, RecState::Stopping);
-}
+void recStop() { s_take.stop(); }
+
+/* Before the board restarts or loses power: a take whose file was never
+ * closed has no sizes in its header and cannot be played. */
+void recClose() { s_take.stopAndWait(kCloseTakeMs); }
 
 /* ── The screen's wishes, to the engine ──────────────────────────────── */
 
@@ -208,10 +166,15 @@ void auSeed(void*)
     s_seedListening = true;
 }
 void auRec(bool on, void*) { on ? recStart() : recStop(); }
-void auPowerOff(void*) { crosspad_gui::getGuiPlatform().sendPowerOff(); }
+void auPowerOff(void*)
+{
+    recClose();
+    crosspad_gui::getGuiPlatform().sendPowerOff();
+}
 void auExit(void*)
 {
     s_engine.setMaster(0.0f, 300);
+    recClose();
     crosspad_gui::fwViewService().flowSwitchAndRestart(false);
 }
 void auChanged(void*)
@@ -259,9 +222,11 @@ void tick(lv_timer_t*)
             cp_drift_seed_done(st == drift::DriftEngine::SeedState::Planted, s_engine.seedFromMic());
         }
     }
-    if (s_rec.load() == RecState::Failed) {
-        s_rec.store(RecState::Idle);
-        cp_drift_rec_failed();
+    switch (s_take.takeEnd()) {
+    case drift::TakeWriter::End::Saved: cp_drift_rec_ended(true, s_take.seconds()); break;
+    case drift::TakeWriter::End::Cut: cp_drift_rec_ended(false, s_take.seconds()); break;
+    case drift::TakeWriter::End::NoFile: cp_drift_rec_failed(); break;
+    case drift::TakeWriter::End::None: break;
     }
     if (s_dirty && lv_tick_get() - s_dirtyAt > kSaveAfterMs) {
         s_dirty = false;
@@ -341,7 +306,7 @@ void lv_DestroyDrift(lv_obj_t* root)
         lv_timer_delete(s_timer);
         s_timer = nullptr;
     }
-    if (cp_drift_recording()) recStop();
+    recStop();
     if (s_dirty) {
         s_dirty = false;
         save();

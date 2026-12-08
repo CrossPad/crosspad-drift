@@ -1,7 +1,7 @@
-# Host tests for Drift's sound: the engine alone, no
-# LVGL, no board. Build and run:
+# Host tests for Drift's sound and its REC writer: the engine and the
+# thread that writes a take, no LVGL, no board. Build and run:
 #   cmake -S tests -B tests/build && cmake --build tests/build && ctest --test-dir tests/build
-# crosspad-core is used for its headers; by default it is the sibling
+# crosspad-core is used for its headers and its WavWriter; by default it is the sibling
 # component of a platform checkout, else pass -DCROSSPAD_CORE_DIR=<path>.
 
 cmake_minimum_required(VERSION 3.14)
@@ -11,7 +11,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(CROSSPAD_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../crosspad-core"
-    CACHE PATH "crosspad-core checkout (headers only)")
+    CACHE PATH "crosspad-core checkout (headers, src/audio/WavWriter.cpp)")
 
 include(FetchContent)
 FetchContent_Declare(
@@ -26,12 +26,16 @@ include(Catch)
 
 add_executable(crosspad_drift_tests
     test_drift_engine.cpp
+    test_drift_rec.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/DriftEngine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/DriftRec.cpp
+    ${CROSSPAD_CORE_DIR}/src/audio/WavWriter.cpp
 )
 target_include_directories(crosspad_drift_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
     ${CROSSPAD_CORE_DIR}/include
 )
 target_compile_options(crosspad_drift_tests PRIVATE -Wall -Wextra -O2)
-target_link_libraries(crosspad_drift_tests PRIVATE Catch2::Catch2WithMain)
+find_package(Threads REQUIRED)
+target_link_libraries(crosspad_drift_tests PRIVATE Catch2::Catch2WithMain Threads::Threads)
 catch_discover_tests(crosspad_drift_tests)
