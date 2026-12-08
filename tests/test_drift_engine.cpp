@@ -185,6 +185,74 @@ TEST_CASE("MIC SEED: a sound is planted, silence is refused")
     REQUIRE(r.peak <= 1.0f);
 }
 
+TEST_CASE("MIC SEED: a too-quiet retake keeps the take already planted")
+{
+    Run r;
+    REQUIRE_FALSE(r.e.seedFromMic());
+    r.e.startSeed();
+    r.render(3.3f, 0.3f);
+    REQUIRE(r.e.seedState() == DriftEngine::SeedState::Planted);
+    REQUIRE(r.e.seedFromMic());
+    r.e.clearSeedState();
+    r.e.setLayer(Seed, true, 1.0f);
+    r.render(6.0f);
+    const float planted = r.peak;
+    REQUIRE(planted > 0.05f);
+
+    /* Pad 8 again in a quiet room: refused, and the grains go on reading
+     * the take from before. */
+    r.e.startSeed();
+    r.render(3.3f, 0.0f);
+    REQUIRE(r.e.seedState() == DriftEngine::SeedState::TooQuiet);
+    REQUIRE(r.e.seedFromMic());
+    r.e.clearSeedState();
+    r.render(6.0f);
+    REQUIRE(r.finite);
+    REQUIRE(r.peak > 0.5f * planted);
+}
+
+TEST_CASE("MIC SEED: a too-quiet first take keeps the built-in seed")
+{
+    Run r;
+    r.e.setLayer(Seed, true, 1.0f);
+    r.render(6.0f);
+    const float builtin = r.peak;
+    REQUIRE(builtin > 0.05f);
+
+    r.e.startSeed();
+    r.render(3.3f, 0.0f);
+    REQUIRE(r.e.seedState() == DriftEngine::SeedState::TooQuiet);
+    REQUIRE_FALSE(r.e.seedFromMic());
+    r.e.clearSeedState();
+    r.render(6.0f);
+    REQUIRE(r.peak > 0.5f * builtin);
+}
+
+TEST_CASE("MIC SEED: a loud retake replaces the take, levelled to its own peak")
+{
+    Run r;
+    r.e.startSeed();
+    r.render(3.3f, 0.3f);
+    REQUIRE(r.e.seedState() == DriftEngine::SeedState::Planted);
+    r.e.clearSeedState();
+    r.e.setLayer(Seed, true, 1.0f);
+    r.render(6.0f);
+    const float first = r.peak;
+
+    /* Ten times quieter, still over the gate: the new take plays, brought
+     * up to the same level -- not the old buffer at the new gain (10x too
+     * loud), not the new buffer at the old gain (10x too quiet). */
+    r.e.startSeed();
+    r.render(3.3f, 0.03f);
+    REQUIRE(r.e.seedState() == DriftEngine::SeedState::Planted);
+    REQUIRE(r.e.seedFromMic());
+    r.e.clearSeedState();
+    r.render(6.0f);
+    REQUIRE(r.finite);
+    REQUIRE(r.peak > 0.4f * first);
+    REQUIRE(r.peak < 2.5f * first);
+}
+
 TEST_CASE("REC: what is heard reaches the ring")
 {
     Run r;

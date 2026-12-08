@@ -81,7 +81,9 @@ void cp_drift_event(int type, int layer, uint8_t midi);
 void cp_drift_set_level(float rms);
 /// The chord playing: its root's scale degree 0..6 and voicing (kStack).
 void cp_drift_set_chord(int root, int stack);
-void cp_drift_seed_done(bool ok);
+/// MIC SEED finished: @p ok = the take was planted; @p from_mic = the Seed
+/// layer reads a mic take (a refused retake keeps the one before).
+void cp_drift_seed_done(bool ok, bool from_mic);
 bool cp_drift_recording(void);
 /// The REC key's state after a failed start (no card).
 void cp_drift_rec_failed(void);

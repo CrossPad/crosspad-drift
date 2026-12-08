@@ -1,6 +1,6 @@
 {
     "name": "crosspad-drift",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "license": "GPL-3.0-or-later",
     "description": "An ambient machine that plays itself: sixteen synthesised layers on the pads, all in key",
     "keywords": [

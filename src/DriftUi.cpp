@@ -655,7 +655,7 @@ void key_ev(lv_event_t* e)
     case 3:
         flash("Listening", "3 SECONDS  \xC2\xB7  MIC SEED");
         if (S.has_au && S.au.seed_start) S.au.seed_start(S.au.user);
-        else cp_drift_seed_done(false);
+        else cp_drift_seed_done(false, false);
         break;
     case 4:
         S.rec = !S.rec;
@@ -1140,11 +1140,13 @@ void cp_drift_set_chord(int root, int stack)
     S.chord_stack = stack;
 }
 
-void cp_drift_seed_done(bool ok)
+void cp_drift_seed_done(bool ok, bool from_mic)
 {
     LOCKED;
     if (!U.root) return;
-    flash(ok ? "Seed planted" : "Too quiet", ok ? "PAD 8  \xC2\xB7  GRAINS" : "PAD 8  \xC2\xB7  BUILT-IN SEED");
+    /* A refused take changes nothing: say which seed the grains still read. */
+    if (ok) flash("Seed planted", "PAD 8  \xC2\xB7  GRAINS");
+    else flash("Too quiet", from_mic ? "PAD 8  \xC2\xB7  LAST TAKE KEPT" : "PAD 8  \xC2\xB7  BUILT-IN SEED");
     set_layer(Seed, true, .8f);
     changed();
 }

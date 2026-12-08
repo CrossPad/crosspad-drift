@@ -90,13 +90,13 @@ public:
             if (!*b) return false;
         }
         const uint32_t seedLen = (uint32_t)(kSeedSec * rate_);
-        builtin_.reset(new (std::nothrow) float[seedLen]);
-        mic_.reset(new (std::nothrow) float[seedLen]);
-        if (!builtin_ || !mic_) return false;
+        seed_.reset(new (std::nothrow) float[seedLen]);
+        take_.reset(new (std::nothrow) float[seedLen]);
+        if (!seed_ || !take_) return false;
         seedLen_ = seedLen;
         makeBuiltinSeed();
-        seed_ = builtin_.get();
         seedGain_ = 1.0f;
+        e_.seedFromMic_.store(false, std::memory_order_relaxed);
         if (!rev_.init(rate_) || !dly_[0].init((uint32_t)(kDelaySec * rate_)) ||
             !dly_[1].init((uint32_t)(kDelaySec * rate_))) {
             return false;
@@ -179,9 +179,10 @@ private:
     OnePole seaLp_[2][2];
     float seaPh_ = 0.0f;
 
-    // The Seed's grains.
-    std::unique_ptr<float[]> builtin_, mic_;
-    const float* seed_ = nullptr;
+    // The Seed's grains. seed_ is what they read: the built-in seed until a
+    // mic take is planted. MIC SEED listens into take_ and the two swap only
+    // when the take is loud enough, so a refused take leaves seed_ as it was.
+    std::unique_ptr<float[]> seed_, take_;
     uint32_t seedLen_ = 0;
     float seedGain_ = 1.0f;
     uint32_t capture_ = 0;           // frames left to listen
@@ -224,11 +225,11 @@ void Voices::makeBuiltinSeed()
             if (ph[k] >= 1.0f) ph[k] -= 1.0f;
         }
         s += 0.12f * air.lp(rng_.bi());
-        builtin_[i] = s;
+        seed_[i] = s;
         peak = std::max(peak, std::fabs(s));
     }
     const float g = peak > 0.0f ? 0.8f / peak : 1.0f;
-    for (uint32_t i = 0; i < seedLen_; ++i) builtin_[i] *= g;
+    for (uint32_t i = 0; i < seedLen_; ++i) seed_[i] *= g;
 }
 
 void Voices::harmony()
@@ -783,7 +784,9 @@ void Voices::process(const float* in, float* out, uint32_t n)
     if (e_.seedReq_.exchange(false, std::memory_order_relaxed) && !capture_) {
         capture_ = seedLen_;
         capturePeak_ = 0.0f;
-        if (seed_ == mic_.get()) for (auto& g : grain_) g.on = false;
+        /* The Seed layer is silent while it listens (the mics would hear
+         * it); a grain cut there does not come back half-way through. */
+        for (auto& g : grain_) g.on = false;
         e_.seedState_.store((uint8_t)DriftEngine::SeedState::Listening, std::memory_order_relaxed);
     }
     if (capture_) {
@@ -791,15 +794,16 @@ void Voices::process(const float* in, float* out, uint32_t n)
         const uint32_t take = std::min(capture_, n);
         for (uint32_t i = 0; i < take; ++i) {
             const float x = 0.5f * (in[2 * i] + in[2 * i + 1]);
-            mic_[at + i] = x;
+            take_[at + i] = x;
             capturePeak_ = std::max(capturePeak_, std::fabs(x));
         }
         capture_ -= take;
         if (!capture_) {
             const bool ok = capturePeak_ > 0.004f;
             if (ok) {
-                seed_ = mic_.get();
+                seed_.swap(take_);
                 seedGain_ = clampf(0.7f / capturePeak_, 0.5f, 40.0f);
+                e_.seedFromMic_.store(true, std::memory_order_relaxed);
             }
             e_.seedState_.store((uint8_t)(ok ? DriftEngine::SeedState::Planted : DriftEngine::SeedState::TooQuiet),
                                 std::memory_order_relaxed);

@@ -256,7 +256,7 @@ void tick(lv_timer_t*)
             s_seedListening = false;
             if (crosspad::IFxBus* b = bus()) b->setSend(crosspad::FxSource::Mic, 0.0f);
             s_engine.clearSeedState();
-            cp_drift_seed_done(st == drift::DriftEngine::SeedState::Planted);
+            cp_drift_seed_done(st == drift::DriftEngine::SeedState::Planted, s_engine.seedFromMic());
         }
     }
     if (s_rec.load() == RecState::Failed) {

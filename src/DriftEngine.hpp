@@ -74,6 +74,9 @@ public:
     enum class SeedState : uint8_t { Idle, Listening, Planted, TooQuiet };
     SeedState seedState() const { return (SeedState)seedState_.load(std::memory_order_relaxed); }
     void clearSeedState() { seedState_.store((uint8_t)SeedState::Idle, std::memory_order_relaxed); }
+    /// True once a mic take is what the Seed layer's grains read (false: the
+    /// built-in seed). A refused take does not change it.
+    bool seedFromMic() const { return seedFromMic_.load(std::memory_order_relaxed); }
 
     /// REC: the output into a ring a writer drains (readRecording()).
     void setRecording(bool on) { rec_.store(on, std::memory_order_relaxed); }
@@ -108,7 +111,7 @@ private:
     std::atomic<int> chordRoot_{0}, chordStack_{0};
     std::atomic<float> volume_{0.75f};
     std::atomic<float> drift_{1.0f}, bright_{0.55f}, space_{0.6f};
-    std::atomic<bool> freeze_{false}, rec_{false}, seedReq_{false};
+    std::atomic<bool> freeze_{false}, rec_{false}, seedReq_{false}, seedFromMic_{false};
     std::atomic<float> masterWant_{1.0f};
     std::atomic<uint32_t> masterMs_{1500}, masterGen_{0};
     std::atomic<uint8_t> seedState_{0};
