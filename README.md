@@ -14,8 +14,9 @@ A pad toggles its layer with a slow fade; the velocity sets its level. Drag on
 the screen: X = brightness, Y = space. Encoder: turn = volume, click = next mood
 (A minor, F lydian, D pentatonic, E "Japan", C "Cosmos"), hold = freeze, turn
 while holding = drift speed. Soft keys: SCENE, EVOLVE, SLEEP (15/30/60 min, then
-power off), SEED, REC (WAV to `/sdcard/crosspad/drift/`). MAIN FW in the scene
-list goes back to the full firmware.
+power off), SEED, REC (WAV to `/sdcard/crosspad/drift/`; a take the card cuts
+short shows REC CUT and its length, a take past 4 GB goes on in the next file).
+MAIN FW in the scene list goes back to the full firmware.
 
 Everything is synthesised; no samples are needed.
 

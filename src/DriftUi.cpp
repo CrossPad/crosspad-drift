@@ -52,10 +52,10 @@ struct State {
     LayerState L[kLayers];
     int scene, mood, chord_root, chord_stack;
     float drift, bright, space, volume, level, kick_a;
-    bool freeze, cap, cap_turned, evolve, rec, awake, touching, chrome;
+    bool freeze, cap, cap_turned, evolve, rec, rec_cut, awake, touching, chrome;
     uint32_t cap_at;
     uint8_t sleep;
-    uint32_t sleep_end, next_evolve, rec_start, last_input;
+    uint32_t sleep_end, next_evolve, rec_start, rec_cut_ms, last_input;
     float vt;
     uint32_t rng;
     bool saved;
@@ -258,8 +258,15 @@ void status()
         char r[32];
         std::snprintf(r, sizeof r, LV_SYMBOL_STOP " %s", t);
         set_text(U.rec, r);
+    } else if (S.rec_cut) {
+        /* A take the card cut short: its length stays up, for whoever comes
+         * back hours later, until REC is pressed again. */
+        fmt_t(t, sizeof t, S.rec_cut_ms);
+        char r[32];
+        std::snprintf(r, sizeof r, "REC CUT %s", t);
+        set_text(U.rec, r);
     }
-    show(U.rec, S.rec);
+    show(U.rec, S.rec || S.rec_cut);
     set_checked(U.key[1], S.evolve);
     set_checked(U.key[2], S.sleep != 0);
     set_checked(U.key[4], S.rec);
@@ -655,13 +662,16 @@ void key_ev(lv_event_t* e)
     case 3:
         flash("Listening", "3 SECONDS  \xC2\xB7  MIC SEED");
         if (S.has_au && S.au.seed_start) S.au.seed_start(S.au.user);
-        else cp_drift_seed_done(false);
+        else cp_drift_seed_done(false, false);
         break;
     case 4:
+        /* STOP says nothing yet: "Saved" comes from cp_drift_rec_ended(),
+         * once the writer has closed the file. */
         S.rec = !S.rec;
+        S.rec_cut = false;
         if (S.rec) S.rec_start = n;
-        else flash("Saved", "WAV  \xC2\xB7  CARD");
         if (S.has_au && S.au.rec) S.au.rec(S.rec, S.au.user);
+        else if (!S.rec) cp_drift_rec_ended(true, 0);
         break;
     }
     status();
@@ -728,7 +738,7 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
     }
     S.awake = false;
     S.chrome = false;
-    S.freeze = S.cap = S.cap_turned = S.touching = S.rec = false;
+    S.freeze = S.cap = S.cap_turned = S.touching = S.rec = S.rec_cut = false;
     S.sleep = 0;
     S.pending_pad = -1;
     for (auto& L : S.L) L.vis = 0;
@@ -1140,11 +1150,13 @@ void cp_drift_set_chord(int root, int stack)
     S.chord_stack = stack;
 }
 
-void cp_drift_seed_done(bool ok)
+void cp_drift_seed_done(bool ok, bool from_mic)
 {
     LOCKED;
     if (!U.root) return;
-    flash(ok ? "Seed planted" : "Too quiet", ok ? "PAD 8  \xC2\xB7  GRAINS" : "PAD 8  \xC2\xB7  BUILT-IN SEED");
+    /* A refused take changes nothing: say which seed the grains still read. */
+    if (ok) flash("Seed planted", "PAD 8  \xC2\xB7  GRAINS");
+    else flash("Too quiet", from_mic ? "PAD 8  \xC2\xB7  LAST TAKE KEPT" : "PAD 8  \xC2\xB7  BUILT-IN SEED");
     set_layer(Seed, true, .8f);
     changed();
 }
@@ -1161,5 +1173,21 @@ void cp_drift_rec_failed(void)
     if (!U.root) return;
     S.rec = false;
     flash("No card", "REC NEEDS THE SD CARD");
+    status();
+}
+
+void cp_drift_rec_ended(bool saved, uint32_t seconds)
+{
+    LOCKED;
+    if (!U.root) return;
+    if (saved) {
+        S.rec = false;         // already, unless the take was closed for MAIN FW
+        flash("Saved", "WAV  \xC2\xB7  CARD");
+    } else {
+        S.rec = false;
+        S.rec_cut = true;
+        S.rec_cut_ms = seconds * 1000u;
+        flash("REC stopped", "CARD FULL OR REMOVED");
+    }
     status();
 }

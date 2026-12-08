@@ -1,7 +1,7 @@
 {
   "name": "Drift",
   "id": "drift",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "An ambient machine that plays itself; you only steer it: four drones, four melody instruments, four textures and four pulses on the pads, all in key, an XY surface for brightness and space, scenes, evolve, a sleep timer, mic seed and REC to the card; the one app of the drift firmware kit",
   "category": "audio",
   "icon": "drift.png",
@@ -17,6 +17,8 @@
     "crosspad-gui": ">=2.0.0,<3.0.0"
   },
   "changelog": [
+    "0.1.2: REC: a take the card cuts short is no longer silent. When a write was refused (card full or pulled) the timer kept counting and STOP said Saved; now REC goes off, the screen says REC stopped and keeps REC CUT with the take's length until REC is pressed again, and the file is closed with the sizes of what the card took. Saved is said once the file is closed, not at the tap. MAIN FW and the sleep timer's power off wait for the take to be closed first. A take that fills a WAV (4 GB, 6 h 45 min) goes on in the next file",
+    "0.1.1: MIC SEED: a take that is too quiet no longer wipes the seed that was playing. Every take was written into the one mic buffer, so a second take in a quiet room left the Seed layer reading near silence while the screen said BUILT-IN SEED; now the mics are heard into a spare buffer that becomes the seed only when the take is loud enough, and a refused retake says LAST TAKE KEPT",
     "0.1.0: Drift: sixteen synthesised layers (warm, strings, glass and sub drones gliding through I-VI-IV-V; bells, rhodes, pluck and kalimba walking the scale; vinyl, rain, sea and a granular seed; soft kick, shaker, clicks and a heartbeat) toggled by the pads with a 3 s fade, velocity = level; five moods, four scenes, EVOLVE every 4 minutes, SLEEP 15/30/60 min then power off, MIC SEED (3 s of the mics into grains), REC to /sdcard/crosspad/drift; X = brightness, Y = space; the encoder's switch held freezes the moment, turned while held sets the drift speed; over core 2.47's IFxBus"
   ]
 }
