@@ -80,9 +80,11 @@ void TakeWriter::stop()
 bool TakeWriter::stopAndWait(uint32_t timeoutMs)
 {
     stop();
-    for (uint32_t waited = 0; busy(); waited += 5) {
+    /* Whole ticks: on the board a usleep() shorter than one spins instead of
+     * yielding, and the writer may be the task that is waited for. */
+    for (uint32_t waited = 0; busy(); waited += kIdleUs / 1000) {
         if (waited >= timeoutMs) return false;
-        usleep(5000);
+        usleep(kIdleUs);
     }
     return true;
 }
