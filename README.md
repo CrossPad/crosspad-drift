@@ -27,3 +27,9 @@ idf.py -B build_v2 -DSDKCONFIG=sdkconfig.v2 -DCROSSPAD_FW_KIT=drift build
 Host tests: `cmake -S tests -B tests/build && cmake --build tests/build && ctest --test-dir tests/build`
 
 GPL-3.0-or-later.
+
+## Changelog
+
+- **0.1.2**: fix: REC reports a take the card cut short
+- **0.1.1**: fix: a too-quiet MIC SEED take keeps the seed that was playing
+- **0.1.0**: first version: an ambient machine that plays itself
