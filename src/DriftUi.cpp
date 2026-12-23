@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <new>
 
@@ -132,21 +133,21 @@ void make_glow()
 /* Each set only when it changes: see the header comment. */
 void set_pos(lv_obj_t* o, int x, int y)
 {
-    if (lv_obj_get_style_x(o, 0) != x || lv_obj_get_style_y(o, 0) != y) lv_obj_set_pos(o, x, y);
+    if (lv_obj_get_style_x(o, LV_PART_MAIN) != x || lv_obj_get_style_y(o, LV_PART_MAIN) != y) lv_obj_set_pos(o, x, y);
 }
 void set_size(lv_obj_t* o, int w, int h)
 {
-    if (lv_obj_get_style_width(o, 0) != w || lv_obj_get_style_height(o, 0) != h) lv_obj_set_size(o, w, h);
+    if (lv_obj_get_style_width(o, LV_PART_MAIN) != w || lv_obj_get_style_height(o, LV_PART_MAIN) != h) lv_obj_set_size(o, w, h);
 }
 void set_bg_opa(lv_obj_t* o, int v)
 {
     const lv_opa_t a = (lv_opa_t)clampi(v, 0, 255);
-    if (lv_obj_get_style_bg_opa(o, 0) != a) lv_obj_set_style_bg_opa(o, a, 0);
+    if (lv_obj_get_style_bg_opa(o, LV_PART_MAIN) != a) lv_obj_set_style_bg_opa(o, a, 0);
 }
 void set_line_opa(lv_obj_t* o, int v)
 {
     const lv_opa_t a = (lv_opa_t)clampi(v, 0, 255);
-    if (lv_obj_get_style_line_opa(o, 0) != a) lv_obj_set_style_line_opa(o, a, 0);
+    if (lv_obj_get_style_line_opa(o, LV_PART_MAIN) != a) lv_obj_set_style_line_opa(o, a, 0);
 }
 void show(lv_obj_t* o, bool on)
 {
@@ -252,7 +253,7 @@ void status()
     }
     set_text(U.st, b);
     const lv_color_t sc = S.freeze ? C(0x4EA6D3) : C(0xE8EAED);
-    if (!lv_color_eq(lv_obj_get_style_text_color(U.st, 0), sc)) lv_obj_set_style_text_color(U.st, sc, 0);
+    if (!lv_color_eq(lv_obj_get_style_text_color(U.st, LV_PART_MAIN), sc)) lv_obj_set_style_text_color(U.st, sc, 0);
     if (S.rec) {
         fmt_t(t, sizeof t, n - S.rec_start);
         char r[32];
@@ -372,7 +373,7 @@ void fade_to(lv_obj_t* o, lv_opa_t to)
     lv_anim_init(&a);
     lv_anim_set_var(&a, o);
     lv_anim_set_exec_cb(&a, opa_cb);
-    lv_anim_set_values(&a, lv_obj_get_style_opa(o, 0), to);
+    lv_anim_set_values(&a, lv_obj_get_style_opa(o, LV_PART_MAIN), to);
     lv_anim_set_duration(&a, 1200);
     lv_anim_start(&a);
 }
@@ -462,7 +463,7 @@ void viz_tick(lv_timer_t*)
         if (opa <= 0) continue;
         const int cx = 160 + (int)(sinf(S.vt * .06f + i * 1.7f) * 100), cy = 100 + (int)(cosf(S.vt * .045f + i * 2.3f) * 42);
         set_pos(U.blob[i], (cx - GLOW / 2) & ~3, (cy - GLOW / 2) & ~3);   // a 144 px redraw: every 4 px, not 2
-        if (lv_obj_get_style_image_opa(U.blob[i], 0) != opa) lv_obj_set_style_image_opa(U.blob[i], (lv_opa_t)opa, 0);
+        if (lv_obj_get_style_image_opa(U.blob[i], LV_PART_MAIN) != opa) lv_obj_set_style_image_opa(U.blob[i], (lv_opa_t)opa, 0);
     }
 
     /* Rain. */
@@ -546,7 +547,7 @@ void viz_tick(lv_timer_t*)
         }
         show(U.grain[i], U.grain_l[i] > 0);
         if (U.grain_l[i] <= 0) continue;
-        set_pos(U.grain[i], lv_obj_get_style_x(U.grain[i], 0), (int)U.grain_y[i]);
+        set_pos(U.grain[i], lv_obj_get_style_x(U.grain[i], LV_PART_MAIN), (int)U.grain_y[i]);
         set_bg_opa(U.grain[i], (int)(200 * U.grain_l[i]) & ~7);
     }
     show(U.tint, S.freeze);
@@ -708,13 +709,19 @@ lv_obj_t* line(lv_obj_t* p, int w, uint32_t col)
     return l;
 }
 
-void root_gone(lv_event_t*)
+/* The timers with it: the screen itself is deleted later, and another one may
+ * be up by then. */
+void forget_screen()
 {
-    LOCKED;
     if (U.mid_t) lv_timer_delete(U.mid_t);
     if (U.gen_t) lv_timer_delete(U.gen_t);
     if (U.viz_t) lv_timer_delete(U.viz_t);
     std::memset(&U, 0, sizeof U);
+}
+void root_gone(lv_event_t* e)
+{
+    LOCKED;
+    if (lv_event_get_target(e) == U.root) forget_screen();
 }
 
 } // namespace
@@ -964,7 +971,7 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
 void cp_drift_forget(void)
 {
     LOCKED;
-    std::memset(&U, 0, sizeof U);
+    forget_screen();
     S.awake = false;
 }
 
