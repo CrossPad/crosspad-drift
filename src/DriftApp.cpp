@@ -11,7 +11,10 @@
 // thread.
 
 #include <cstdio>
+#include <cstring>
 #include <memory>
+#include <new>
+#include <string>
 
 #include <crosspad/app/AppRegistrar.hpp>
 #include <crosspad/audio/IFxBus.hpp>
@@ -26,21 +29,29 @@
 #include "crosspad-gui/components/power_gesture.h"
 #include "crosspad-gui/fw/IFwViewService.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
+#include "crosspad-gui/twin/app_feed.h"
 #include "crosspad-gui/widgets/gui_helpers.h"
 
 #include "lvgl.h"
 
 #include "DriftEngine.hpp"
+#include "DriftFeed.hpp"
 #include "DriftRec.hpp"
 #include "DriftUi.hpp"
 
+namespace app_feed = crosspad_gui::app_feed;
+
 namespace {
+
+constexpr const char* kFeedApp = "Drift";      // the AppRegistry name below
+constexpr uint32_t kStateMs = 100;             // the state to a following computer, 10 a second at most
+constexpr uint32_t kAgainMs = 2000;            // said again: whatever set the two apart is over then
 
 constexpr const char* kPadLogicName = "Drift";
 constexpr const char* kNs = "drift";
 constexpr uint32_t kTickMs = 30;
 constexpr uint32_t kSaveAfterMs = 2000;        // settle before an NVS write
-constexpr const char* kRecDir = "/sdcard/crosspad/drift";
+constexpr const char* kRecDir = "/crosspad/drift";   // on the card
 
 drift::DriftEngine s_engine;     // lives as long as the firmware: the render may hold it a block after detach
 
@@ -67,8 +78,13 @@ std::shared_ptr<DriftPadLogic> s_padLogic;
 uint32_t s_dirtyAt = 0;
 bool s_dirty = false;
 
+/* A CrossPad's state came: nothing of this run is kept. */
+bool s_foreign = false;
+bool shownOnly() { return s_foreign || app_feed::following(); }
+
 void save()
 {
+    if (shownOnly()) return;
     crosspad::IKeyValueStore* kv = store();
     if (!kv) return;
     cp_drift_state_t st;
@@ -117,15 +133,18 @@ void restore()
 drift::TakeWriter s_take;
 constexpr uint32_t kCloseTakeMs = 4000;        // the most a restart or a power off waits for the file to close
 
+/* The folders on this platform, said by the LVGL thread before the writer starts. */
+std::string s_cardDir, s_recDir;
+
 /* The writer's thread: the next free drift_NNN.wav on the card. */
 bool nextTakePath(char* path, size_t size)
 {
     crosspad::IFileSystem* fs = crosspad::getPlatformServices().fileSystem;
     if (!fs) return false;
-    fs->makeDir("/sdcard/crosspad");
-    fs->makeDir(kRecDir);
+    fs->makeDir(s_cardDir.c_str());
+    fs->makeDir(s_recDir.c_str());
     for (int i = 1; i < 1000; ++i) {
-        std::snprintf(path, size, "%s/drift_%03d.wav", kRecDir, i);
+        std::snprintf(path, size, "%s/drift_%03d.wav", s_recDir.c_str(), i);
         if (fs->stat(path, nullptr) == crosspad::FsStat::Missing) return true;
     }
     return false;                              // 999 takes: none is written over
@@ -133,6 +152,12 @@ bool nextTakePath(char* path, size_t size)
 
 void recStart()
 {
+    if (s_take.busy()) {   // the take before still reads the folder's name
+        cp_drift_rec_failed();
+        return;
+    }
+    s_cardDir = crosspad_gui::getGuiPlatform().storagePath("/crosspad");
+    s_recDir = crosspad_gui::getGuiPlatform().storagePath(kRecDir);
     if (!s_take.start(s_engine, nextTakePath)) cp_drift_rec_failed();
 }
 
@@ -159,20 +184,27 @@ void auSpace(float b, float s, bool freeze, void*)
 void auMaster(float g, uint32_t ms, void*) { s_engine.setMaster(g, ms); }
 void auSeed(void*)
 {
+    if (shownOnly()) return;
     /* The microphones go to the bus only while the seed listens. */
     if (crosspad::IFxBus* b = bus()) b->setSend(crosspad::FxSource::Mic, 1.0f);
     s_engine.clearSeedState();
     s_engine.startSeed();
     s_seedListening = true;
 }
-void auRec(bool on, void*) { on ? recStart() : recStop(); }
+void auRec(bool on, void*)
+{
+    if (shownOnly()) return;
+    on ? recStart() : recStop();
+}
 void auPowerOff(void*)
 {
+    if (shownOnly()) return;
     recClose();
     crosspad_gui::getGuiPlatform().sendPowerOff();
 }
 void auExit(void*)
 {
+    if (shownOnly()) return;   // a view switches no firmware
     s_engine.setMaster(0.0f, 300);
     recClose();
     crosspad_gui::fwViewService().flowSwitchAndRestart(false);
@@ -182,6 +214,63 @@ void auChanged(void*)
     s_dirty = true;
     s_dirtyAt = lv_tick_get();
 }
+
+/* ── The CrossPad's side of the live view ────────────────────────────── */
+
+struct Sender {
+    drift::ScreenState now;
+    uint8_t msg[drift::kStateBytes], sent[drift::kStateBytes];
+    size_t len = 0;
+    uint32_t at = 0, session = 0;
+};
+std::unique_ptr<Sender> s_send;   // only while a computer follows: PSRAM on the board, by its size
+
+void feedOut()
+{
+    const bool wanted = app_feed::wanted();
+    cp_drift_want_frames(wanted);
+    if (!wanted) {
+        s_send.reset();
+        return;
+    }
+    if (!s_send) s_send.reset(new (std::nothrow) Sender);
+    if (!s_send) return;
+    Sender& s = *s_send;
+    const uint32_t now = lv_tick_get();
+    if (s.session != app_feed::session()) s.len = 0;
+    if (s.len && now - s.at < kStateMs) return;
+    cp_drift_get_screen(s.now);
+    const size_t n = drift::encodeState(s.now, s.msg);
+    if (n != s.len || now - s.at >= kAgainMs || std::memcmp(s.msg, s.sent, n - drift::kStateTail) != 0) {
+        if (!app_feed::send(kFeedApp, s.msg, n)) return;   // the queue is full: the next tick
+        std::memcpy(s.sent, s.msg, n);
+        s.len = n;
+        s.at = now;
+        s.session = app_feed::session();
+    }
+}
+
+void auFrame(const drift::ScreenFrame& f, void*)
+{
+    uint8_t msg[drift::kFrameBytes];
+    app_feed::send(kFeedApp, msg, drift::encodeFrame(f, msg));
+}
+
+#ifndef ESP_PLATFORM
+/* ── The computer's side ─────────────────────────────────────────────── */
+
+void feedIn(const uint8_t* data, size_t len, uint32_t tick)
+{
+    drift::ScreenState s;
+    drift::ScreenFrame f;
+    if (drift::decodeFrame(data, len, f)) {
+        cp_drift_show_frame(f);
+    } else if (drift::decodeState(data, len, s)) {
+        s_foreign = true;
+        cp_drift_show(s, tick);
+    }
+}
+#endif
 
 /* ── LVGL thread ─────────────────────────────────────────────────────── */
 
@@ -207,6 +296,15 @@ void paintPads()
 
 void tick(lv_timer_t*)
 {
+    feedOut();
+#ifndef ESP_PLATFORM
+    cp_drift_set_shown(app_feed::following());
+    if (app_feed::following()) {   // the engine on the screen is the CrossPad's
+        cp_drift_tick();
+        paintPads();
+        return;
+    }
+#endif
     drift::Event ev;
     while (s_engine.popEvent(ev)) cp_drift_event(ev.type, ev.layer, ev.midi);
     cp_drift_set_level(s_engine.level());
@@ -264,7 +362,7 @@ lv_obj_t* lv_CreateDrift(lv_obj_t* parent, App* app)
     (void)app;
     restore();
     static const cp_drift_audio_t au = {auLayer, auMood,     auMorph, auVolume,  auDrift, auSpace, auMaster,
-                                        auSeed,  auRec,      auPowerOff, auExit, auChanged, nullptr};
+                                        auSeed,  auRec,      auPowerOff, auExit, auChanged, auFrame, nullptr};
     cp_drift_set_audio(&au);
 
     if (crosspad::IFxBus* b = bus()) {
@@ -272,6 +370,9 @@ lv_obj_t* lv_CreateDrift(lv_obj_t* parent, App* app)
         for (int o = 0; o < (int)crosspad::FxOutput::Count; ++o) b->setReturn((crosspad::FxOutput)o, true);
         b->attach(&s_engine);
     }
+#ifndef ESP_PLATFORM
+    cp_drift_set_shown(app_feed::following());
+#endif
     lv_obj_t* root = cp_drift_create(parent);
 
     s_input = lv_obj_create(root);
@@ -297,6 +398,9 @@ lv_obj_t* lv_CreateDrift(lv_obj_t* parent, App* app)
     }
     for (auto& c : s_padColor) c = 0xFFFFFFFFu;
     s_timer = lv_timer_create(tick, kTickMs, nullptr);
+#ifndef ESP_PLATFORM
+    app_feed::setReceiver(feedIn);
+#endif
     return root;
 }
 
@@ -306,6 +410,11 @@ void lv_DestroyDrift(lv_obj_t* root)
         lv_timer_delete(s_timer);
         s_timer = nullptr;
     }
+#ifndef ESP_PLATFORM
+    app_feed::setReceiver(nullptr);
+#endif
+    cp_drift_want_frames(false);
+    s_send.reset();
     recStop();
     if (s_dirty) {
         s_dirty = false;

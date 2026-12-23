@@ -83,7 +83,8 @@ TEST_CASE("each layer alone makes sound")
     for (int l = 0; l < kLayers; ++l) {
         Run r;
         r.e.setLayer(l, true, 1.0f);
-        r.render(10.0f);
+        // A melody plays by chance, a sixteenth in twenty for the bells: ten seconds may hold none.
+        r.render(kLayerDefs[l].family == Family::Melody ? 60.0f : 10.0f);
         INFO("layer " << kLayerDefs[l].name);
         REQUIRE(r.finite);
         REQUIRE(r.peak > 0.005f);

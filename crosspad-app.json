@@ -10,7 +10,8 @@
     "drift"
   ],
   "platforms": [
-    "esp-idf"
+    "esp-idf",
+    "pc"
   ],
   "requires": {
     "crosspad-core": ">=2.47.0,<3.0.0",
