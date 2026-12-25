@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "DriftRec.hpp"
 
+#ifdef ESP_PLATFORM
 #include <pthread.h>
 #include <unistd.h>
+#else
+#include <chrono>
+#include <system_error>
+#include <thread>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -17,7 +23,14 @@ namespace drift {
 
 namespace {
 constexpr uint32_t kChunk = 2048;          // frames per write
-constexpr useconds_t kIdleUs = 20000;      // the ring is empty: wait a little
+constexpr uint32_t kIdleUs = 20000;        // the ring is empty: wait a little
+#ifdef ESP_PLATFORM
+constexpr size_t kPathMax = 64;
+void idle() { usleep(kIdleUs); }
+#else
+constexpr size_t kPathMax = 512;           // the card is a folder of the computer's
+void idle() { std::this_thread::sleep_for(std::chrono::microseconds(kIdleUs)); }
+#endif
 
 /* A cut take's header and its file disagree: the sizes say what was handed
  * to stdio, the card took less (the last buffer, or the write back of the
@@ -57,6 +70,7 @@ bool TakeWriter::start(DriftEngine& engine, PathFn path, uint32_t maxFramesPerFi
     end_.store(End::None);
     engine.setRecording(true);
 
+#ifdef ESP_PLATFORM
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 6144);           // stdio + FATFS; a host refuses one this small and keeps its own
@@ -64,6 +78,14 @@ bool TakeWriter::start(DriftEngine& engine, PathFn path, uint32_t maxFramesPerFi
     pthread_t t;
     const bool made = pthread_create(&t, &attr, entry, this) == 0;
     pthread_attr_destroy(&attr);
+#else
+    bool made = true;
+    try {
+        std::thread(entry, this).detach();
+    } catch (const std::system_error&) {
+        made = false;
+    }
+#endif
     if (!made) {
         engine.setRecording(false);
         state_.store(State::Idle);
@@ -84,7 +106,7 @@ bool TakeWriter::stopAndWait(uint32_t timeoutMs)
      * yielding, and the writer may be the task that is waited for. */
     for (uint32_t waited = 0; busy(); waited += kIdleUs / 1000) {
         if (waited >= timeoutMs) return false;
-        usleep(kIdleUs);
+        idle();
     }
     return true;
 }
@@ -99,7 +121,7 @@ void TakeWriter::run()
 {
     DriftEngine& e = *engine_;
     crosspad::WavWriter wav;
-    char path[64] = "";
+    char path[kPathMax] = "";
     std::unique_ptr<int16_t[]> buf(new (std::nothrow) int16_t[kChunk * 2]);
     uint64_t frames = 0;        // over every file of the take
     uint32_t files = 0;
@@ -113,7 +135,7 @@ void TakeWriter::run()
             const uint32_t got = e.readRecording(buf.get(), kChunk);
             if (!got) {
                 if (state_.load() == State::Stopping) break;
-                usleep(kIdleUs);
+                idle();
                 continue;
             }
             for (uint32_t done = 0; done < got;) {
@@ -147,7 +169,7 @@ void TakeWriter::run()
     /* Nothing of this take may open the next one: let the block the render
      * was in land, then empty the ring. */
     if (buf) {
-        usleep(kIdleUs);
+        idle();
         while (e.readRecording(buf.get(), kChunk)) {}
     }
     seconds_.store((uint32_t)(frames / rate_));

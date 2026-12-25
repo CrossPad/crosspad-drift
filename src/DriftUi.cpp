@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <new>
 
@@ -59,6 +60,11 @@ struct State {
     float vt;
     uint32_t rng;
     bool saved;
+    // For a computer that shows this screen, or for a screen that shows one.
+    bool shown, want_frames;
+    uint32_t rain, flash_at;
+    uint8_t flashes;
+    drift::ScreenFrame out;              // the frame being gathered
     // Left by the pads' task for the LVGL thread.
     int pending_pad;
     uint8_t pending_vel;
@@ -132,21 +138,21 @@ void make_glow()
 /* Each set only when it changes: see the header comment. */
 void set_pos(lv_obj_t* o, int x, int y)
 {
-    if (lv_obj_get_style_x(o, 0) != x || lv_obj_get_style_y(o, 0) != y) lv_obj_set_pos(o, x, y);
+    if (lv_obj_get_style_x(o, LV_PART_MAIN) != x || lv_obj_get_style_y(o, LV_PART_MAIN) != y) lv_obj_set_pos(o, x, y);
 }
 void set_size(lv_obj_t* o, int w, int h)
 {
-    if (lv_obj_get_style_width(o, 0) != w || lv_obj_get_style_height(o, 0) != h) lv_obj_set_size(o, w, h);
+    if (lv_obj_get_style_width(o, LV_PART_MAIN) != w || lv_obj_get_style_height(o, LV_PART_MAIN) != h) lv_obj_set_size(o, w, h);
 }
 void set_bg_opa(lv_obj_t* o, int v)
 {
     const lv_opa_t a = (lv_opa_t)clampi(v, 0, 255);
-    if (lv_obj_get_style_bg_opa(o, 0) != a) lv_obj_set_style_bg_opa(o, a, 0);
+    if (lv_obj_get_style_bg_opa(o, LV_PART_MAIN) != a) lv_obj_set_style_bg_opa(o, a, 0);
 }
 void set_line_opa(lv_obj_t* o, int v)
 {
     const lv_opa_t a = (lv_opa_t)clampi(v, 0, 255);
-    if (lv_obj_get_style_line_opa(o, 0) != a) lv_obj_set_style_line_opa(o, a, 0);
+    if (lv_obj_get_style_line_opa(o, LV_PART_MAIN) != a) lv_obj_set_style_line_opa(o, a, 0);
 }
 void show(lv_obj_t* o, bool on)
 {
@@ -187,6 +193,8 @@ void set_layer(int i, bool on, float v)
 void mid_hide(lv_timer_t*) { lv_obj_fade_out(U.mid, 500, 0); }
 void flash(const char* b, const char* s)
 {
+    S.flashes++;
+    S.flash_at = now();
     lv_label_set_text(U.mid_b, b);
     lv_label_set_text(U.mid_s, s ? s : "");
     lv_obj_fade_in(U.mid, 300, 0);
@@ -252,7 +260,7 @@ void status()
     }
     set_text(U.st, b);
     const lv_color_t sc = S.freeze ? C(0x4EA6D3) : C(0xE8EAED);
-    if (!lv_color_eq(lv_obj_get_style_text_color(U.st, 0), sc)) lv_obj_set_style_text_color(U.st, sc, 0);
+    if (!lv_color_eq(lv_obj_get_style_text_color(U.st, LV_PART_MAIN), sc)) lv_obj_set_style_text_color(U.st, sc, 0);
     if (S.rec) {
         fmt_t(t, sizeof t, n - S.rec_start);
         char r[32];
@@ -372,26 +380,62 @@ void fade_to(lv_obj_t* o, lv_opa_t to)
     lv_anim_init(&a);
     lv_anim_set_var(&a, o);
     lv_anim_set_exec_cb(&a, opa_cb);
-    lv_anim_set_values(&a, lv_obj_get_style_opa(o, 0), to);
+    lv_anim_set_values(&a, lv_obj_get_style_opa(o, LV_PART_MAIN), to);
     lv_anim_set_duration(&a, 1200);
     lv_anim_start(&a);
+}
+void fade_chrome()
+{
+    S.chrome = false;
+    fade_to(U.sk, 0);
+    fade_to(U.hd, 128);
+    fade_to(U.st, 77);
+    keys_clickable(false);
 }
 
 /* ── what the engine played ──────────────────────────────────────────── */
 
+/* A star, a ring or a grain born at x, y; kept for the next frame a computer gets. */
+void spark(uint8_t type, int x, int y)
+{
+    if (S.want_frames && S.out.n < drift::ScreenFrame::kSparks)
+        S.out.spark[S.out.n++] = {type, (uint16_t)x, (uint8_t)y};
+    if (type == drift::ScreenFrame::Star) {
+        const int i = U.star_next++ % N_STARS;
+        U.star_l[i] = 1;
+        set_pos(U.star[i], x, y);
+    } else if (type == drift::ScreenFrame::Ring) {
+        const int i = U.ring_next++ % N_RING;
+        U.ring_l[i] = 1;
+        U.ring_r[i] = 4;
+    } else {
+        const int i = U.grain_next++ % N_GRAIN;
+        U.grain_l[i] = 1;
+        U.grain_y[i] = (float)y;
+        set_pos(U.grain[i], x, y);
+    }
+}
 void viz_star(uint8_t midi)
 {
-    const int i = U.star_next++ % N_STARS;
-    U.star_l[i] = 1;
-    set_pos(U.star[i], 30 + (int)(frand() * 260), 150 - clampi((midi - 60) * 4, 0, 120));
+    const int x = 30 + (int)(frand() * 260);
+    spark(drift::ScreenFrame::Star, x, 150 - clampi((midi - 60) * 4, 0, 120));
 }
-void viz_ring() { const int i = U.ring_next++ % N_RING; U.ring_l[i] = 1; U.ring_r[i] = 4; }
+void viz_ring() { spark(drift::ScreenFrame::Ring, 0, 0); }
 void viz_grain()
 {
-    const int i = U.grain_next++ % N_GRAIN;
-    U.grain_l[i] = 1;
-    U.grain_y[i] = 150 + frand() * 60;
-    set_pos(U.grain[i], (int)(frand() * W), (int)U.grain_y[i]);
+    const int y = (int)(150 + frand() * 60);
+    spark(drift::ScreenFrame::Grain, (int)(frand() * W), y);
+}
+
+/* Where the rain's drops are, from one number. */
+void seed_rain(uint32_t seed)
+{
+    for (auto& drop : U.rain_seed) {
+        for (float& v : drop) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            v = (float)(seed & 0xFFFF) / 65535.f;
+        }
+    }
 }
 
 /* ── EVOLVE and SLEEP (a slow timer) ─────────────────────────────────── */
@@ -416,7 +460,7 @@ void evolve()
 void gen_tick(lv_timer_t*)
 {
     LOCKED;
-    if (!S.awake) return;
+    if (!S.awake || S.shown) return;   // a screen that shows a CrossPad decides nothing
     const uint32_t n = now();
     if (S.cap && !S.freeze && !S.cap_turned && n - S.cap_at >= HOLD_MS) {
         S.freeze = true;
@@ -432,26 +476,28 @@ void gen_tick(lv_timer_t*)
 
 /* ── the visual ──────────────────────────────────────────────────────── */
 
-void viz_tick(lv_timer_t*)
+/* The kick dies away, stars, rings and grains age: @p dt seconds. */
+void age(float dt)
 {
-    LOCKED;
-    const uint32_t n = now();
-    float dt = (float)(n - U.viz_last) / 1000.f;
-    U.viz_last = n;
-    if (dt > .2f) dt = .2f;
-    U.frame++;
-    if (!S.freeze) S.vt += dt * S.drift;
-    if (S.chrome && n - S.last_input > IDLE_MS && !S.touching) {
-        S.chrome = false;
-        fade_to(U.sk, 0);
-        fade_to(U.hd, 128);
-        fade_to(U.st, 77);
-        keys_clickable(false);
+    S.kick_a *= powf(.02f, dt);
+    if (S.freeze) return;
+    for (float& l : U.star_l) {
+        l -= dt / 3;
+        if (l < 0) l = 0;
     }
-    for (auto& L : S.L) {
-        const float tg = (L.on && S.awake) ? L.v : 0;
-        L.vis += (tg - L.vis) * clampf(dt / 1.6f, 0, 1);
+    for (int i = 0; i < N_RING; i++) {
+        U.ring_r[i] += dt * 70;
+        U.ring_l[i] -= dt / 3;
     }
+    for (int i = 0; i < N_GRAIN; i++) {
+        U.grain_l[i] -= dt / 2;
+        U.grain_y[i] -= dt * 14;
+    }
+}
+
+/* The visual as it stands now; @p odd: a frame the vinyl's specks skip. */
+void paint(bool odd)
+{
     const float br = .45f + S.bright * .75f;
 
     /* Drone glows: one each, drifting; brighter with the level and X. */
@@ -462,7 +508,7 @@ void viz_tick(lv_timer_t*)
         if (opa <= 0) continue;
         const int cx = 160 + (int)(sinf(S.vt * .06f + i * 1.7f) * 100), cy = 100 + (int)(cosf(S.vt * .045f + i * 2.3f) * 42);
         set_pos(U.blob[i], (cx - GLOW / 2) & ~3, (cy - GLOW / 2) & ~3);   // a 144 px redraw: every 4 px, not 2
-        if (lv_obj_get_style_image_opa(U.blob[i], 0) != opa) lv_obj_set_style_image_opa(U.blob[i], (lv_opa_t)opa, 0);
+        if (lv_obj_get_style_image_opa(U.blob[i], LV_PART_MAIN) != opa) lv_obj_set_style_image_opa(U.blob[i], (lv_opa_t)opa, 0);
     }
 
     /* Rain. */
@@ -479,7 +525,7 @@ void viz_tick(lv_timer_t*)
     /* Vinyl specks. */
     const float vy = S.L[Vinyl].vis;
     for (auto* sp : U.speck) {
-        if (U.frame & 1) break;
+        if (odd) break;
         const bool v = vy > .01f && frand() < .5f;
         show(sp, v);
         if (v) {
@@ -489,7 +535,6 @@ void viz_tick(lv_timer_t*)
     }
 
     /* The horizon thumps with the kick. */
-    S.kick_a *= powf(.02f, dt);
     if (S.kick_a > 0.01f || !U.horizon_flat) {
         U.horizon_flat = S.kick_a <= 0.01f;
         for (int i = 0; i < WAVE_PTS; i++) {
@@ -518,8 +563,6 @@ void viz_tick(lv_timer_t*)
 
     /* Stars (melody notes), rings (the heart), grains (the seed). */
     for (int i = 0; i < N_STARS; i++) {
-        if (!S.freeze) U.star_l[i] -= dt / 3;
-        if (U.star_l[i] < 0) U.star_l[i] = 0;
         show(U.star[i], U.star_l[i] > 0);
         if (U.star_l[i] <= 0) continue;
         const int sz = 2 + (int)(U.star_l[i] * 4);
@@ -527,10 +570,6 @@ void viz_tick(lv_timer_t*)
         set_bg_opa(U.star[i], (int)(255 * U.star_l[i]) & ~7);
     }
     for (int i = 0; i < N_RING; i++) {
-        if (!S.freeze) {
-            U.ring_r[i] += dt * 70;
-            U.ring_l[i] -= dt / 3;
-        }
         show(U.ring[i], U.ring_l[i] > 0);
         if (U.ring_l[i] <= 0) continue;
         const int r = (int)U.ring_r[i];
@@ -540,20 +579,51 @@ void viz_tick(lv_timer_t*)
         if (lv_obj_get_style_arc_opa(U.ring[i], LV_PART_MAIN) != ao) lv_obj_set_style_arc_opa(U.ring[i], ao, LV_PART_MAIN);
     }
     for (int i = 0; i < N_GRAIN; i++) {
-        if (!S.freeze) {
-            U.grain_l[i] -= dt / 2;
-            U.grain_y[i] -= dt * 14;
-        }
         show(U.grain[i], U.grain_l[i] > 0);
         if (U.grain_l[i] <= 0) continue;
-        set_pos(U.grain[i], lv_obj_get_style_x(U.grain[i], 0), (int)U.grain_y[i]);
+        set_pos(U.grain[i], lv_obj_get_style_x(U.grain[i], LV_PART_MAIN), (int)U.grain_y[i]);
         set_bg_opa(U.grain[i], (int)(200 * U.grain_l[i]) & ~7);
     }
     show(U.tint, S.freeze);
-    if (n - U.st_ms > 500) {
+}
+
+
+void viz_tick(lv_timer_t*)
+{
+    LOCKED;
+    if (S.shown) return;   // the CrossPad's frames draw it
+    const uint32_t n = now();
+    float dt = (float)(n - U.viz_last) / 1000.f;
+    U.viz_last = n;
+    if (dt > .2f) dt = .2f;
+    U.frame++;
+    if (!S.freeze) S.vt += dt * S.drift;
+    if (S.chrome && n - S.last_input > IDLE_MS && !S.touching) fade_chrome();
+    for (auto& L : S.L) {
+        const float tg = (L.on && S.awake) ? L.v : 0;
+        L.vis += (tg - L.vis) * clampf(dt / 1.6f, 0, 1);
+    }
+    age(dt);
+    const bool odd = U.frame & 1, send = S.want_frames && S.has_au && S.au.frame;
+    if (send) S.out.rng = S.rng;
+    paint(odd);
+    const bool write = n - U.st_ms > 500;
+    if (write) {
         U.st_ms = n;
         status();
     }
+    if (send) {
+        S.out.status = write;
+        S.out.freeze = S.freeze;
+        S.out.odd = odd;
+        S.out.vt = S.vt;
+        S.out.ms = (uint8_t)(dt * 1000.f + .5f);
+        S.out.level = (uint8_t)(clampf(S.level, 0, 1) * 255.f + .5f);
+        S.out.kick = (uint8_t)(clampf(S.kick_a, 0, 1) * 255.f + .5f);
+        for (int k = 0; k < kLayers; k++) S.out.vis[k] = (uint8_t)(clampf(S.L[k].vis, 0, 1) * 255.f + .5f);
+        S.au.frame(S.out, S.au.user);
+    }
+    S.out.n = 0;
 }
 
 /* ── input ───────────────────────────────────────────────────────────── */
@@ -708,13 +778,19 @@ lv_obj_t* line(lv_obj_t* p, int w, uint32_t col)
     return l;
 }
 
-void root_gone(lv_event_t*)
+/* The timers with it: the screen itself is deleted later, and another one may
+ * be up by then. */
+void forget_screen()
 {
-    LOCKED;
     if (U.mid_t) lv_timer_delete(U.mid_t);
     if (U.gen_t) lv_timer_delete(U.gen_t);
     if (U.viz_t) lv_timer_delete(U.viz_t);
     std::memset(&U, 0, sizeof U);
+}
+void root_gone(lv_event_t* e)
+{
+    LOCKED;
+    if (lv_event_get_target(e) == U.root) forget_screen();
 }
 
 } // namespace
@@ -768,9 +844,10 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
         lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
     }
+    S.rain = rnd();
+    seed_rain(S.rain);
     for (int i = 0; i < N_RAIN; i++) {
         U.rain[i] = box(U.viz, 0, 0, 1, 9, 0);
-        for (float& v : U.rain_seed[i]) v = frand();
         lv_obj_add_flag(U.rain[i], LV_OBJ_FLAG_HIDDEN);
     }
     for (auto*& o : U.speck) {
@@ -964,7 +1041,7 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
 void cp_drift_forget(void)
 {
     LOCKED;
-    std::memset(&U, 0, sizeof U);
+    forget_screen();
     S.awake = false;
 }
 
@@ -1190,4 +1267,124 @@ void cp_drift_rec_ended(bool saved, uint32_t seconds)
         flash("REC stopped", "CARD FULL OR REMOVED");
     }
     status();
+}
+
+/* ── for a computer that shows this CrossPad, and on that computer ────── */
+
+void cp_drift_want_frames(bool on)
+{
+    LOCKED;
+    S.want_frames = on;
+}
+
+void cp_drift_get_screen(ScreenState& s)
+{
+    using T = ScreenState;
+    LOCKED;
+    s = T();
+    if (!U.root) return;
+    const uint32_t n = now();
+    const bool list = !lv_obj_has_flag(U.list, LV_OBJ_FLAG_HIDDEN);
+    s.flags = (S.freeze ? T::kFreeze : 0) | (S.evolve ? T::kEvolve : 0) | (S.rec ? T::kRec : 0) | (S.rec_cut ? T::kRecCut : 0) |
+              (S.awake ? T::kAwake : 0) | (S.chrome ? T::kChrome : 0) | (list ? T::kList : 0);
+    s.scene = (uint8_t)S.scene;
+    s.mood = (uint8_t)S.mood;
+    s.root = (uint8_t)clampi(S.chord_root, 0, 6);
+    s.stack = S.chord_stack ? 1 : 0;
+    s.drift = (uint8_t)clampi((int)(S.drift * 4 + .5f), 1, 8);
+    s.bright = (uint8_t)(S.bright * 100 + .5f);
+    s.space = (uint8_t)(S.space * 100 + .5f);
+    s.volume = (uint8_t)(S.volume * 100 + .5f);
+    for (int k = 0; k < kLayers; k++) {
+        if (S.L[k].on) s.on |= (uint16_t)(1u << k);
+        s.level[k] = (uint8_t)clampi((int)(S.L[k].v * 100 + .5f), 0, 100);
+    }
+    s.sleep = S.sleep;
+    s.rain = S.rain;
+    s.flashes = S.flashes;
+    std::snprintf(s.flash, sizeof s.flash, "%s", lv_label_get_text(U.mid_b));
+    std::snprintf(s.sub, sizeof s.sub, "%s", lv_label_get_text(U.mid_s));
+    s.flashAge = S.flashes ? (uint8_t)clampi((int)((n - S.flash_at) / 10), 0, 255) : 255;
+    s.sleepLeft = S.sleep && S.sleep_end > n ? S.sleep_end - n : 0;
+    s.evolveLeft = S.next_evolve > n ? S.next_evolve - n : 0;
+    s.recMs = S.rec ? n - S.rec_start : 0;
+    s.recCutMs = S.rec_cut ? S.rec_cut_ms : 0;
+}
+
+void cp_drift_set_shown(bool on)
+{
+    LOCKED;
+    S.shown = on;
+}
+
+void cp_drift_show(const ScreenState& s, uint32_t tick)
+{
+    using T = ScreenState;
+    LOCKED;
+    if (!U.root) return;
+    S.shown = true;
+    const bool scene = s.scene != S.scene || s.mood != S.mood;
+    /* What a hand changed is written on the status line at once, as there; the chord with the next frame's. */
+    const bool hand = (bool)(s.flags & T::kFreeze) != S.freeze || (bool)(s.flags & T::kEvolve) != S.evolve ||
+                      (bool)(s.flags & T::kRec) != S.rec || (bool)(s.flags & T::kRecCut) != S.rec_cut || s.sleep != S.sleep ||
+                      s.drift != (uint8_t)(S.drift * 4 + .5f) || !U.st_ms;
+    S.scene = s.scene;
+    S.mood = s.mood;
+    S.chord_root = s.root;
+    S.chord_stack = s.stack;
+    S.drift = s.drift / 4.f;
+    S.bright = s.bright / 100.f;
+    S.space = s.space / 100.f;
+    S.volume = s.volume / 100.f;
+    for (int k = 0; k < kLayers; k++) {
+        S.L[k].on = s.on & (1u << k);
+        S.L[k].v = s.level[k] / 100.f;
+    }
+    S.freeze = s.flags & T::kFreeze;
+    S.evolve = s.flags & T::kEvolve;
+    S.rec = s.flags & T::kRec;
+    S.rec_cut = s.flags & T::kRecCut;
+    S.sleep = s.sleep;
+    S.sleep_end = tick + s.sleepLeft;
+    S.next_evolve = tick + s.evolveLeft;
+    S.rec_start = tick - s.recMs;
+    S.rec_cut_ms = s.recCutMs;
+    if (S.rain != s.rain) {
+        S.rain = s.rain;
+        seed_rain(S.rain);
+    }
+    S.awake = s.flags & T::kAwake;
+    if (!S.awake) set_text(U.wake_b, "GOOD NIGHT");
+    show(U.wake, !S.awake);
+    if (s.flags & T::kChrome) poke();
+    else if (S.chrome) fade_chrome();
+    const bool list = s.flags & T::kList;
+    if (list)
+        for (int i = 0; i < kScenes; i++) set_checked(U.row[i], i == S.scene);
+    show(U.list, list);
+    if (scene) header();
+    /* A message this screen showed by itself a moment ago, from the same touch, is not started again. */
+    if (s.flashes != S.flashes && s.flashAge < 150 &&
+        (std::strcmp(lv_label_get_text(U.mid_b), s.flash) || std::strcmp(lv_label_get_text(U.mid_s), s.sub) || now() - S.flash_at > 600))
+        flash(s.flash, s.sub);
+    S.flashes = s.flashes;
+    if (hand) status();
+    U.st_ms = 1;
+}
+
+void cp_drift_show_frame(const ScreenFrame& f)
+{
+    LOCKED;
+    if (!U.root) return;
+    S.shown = true;
+    S.freeze = f.freeze;
+    for (int i = 0; i < f.n; i++) spark(f.spark[i].type, f.spark[i].x, f.spark[i].y);
+    age(f.ms / 1000.f);
+    S.vt = f.vt;
+    S.level = f.level / 255.f;
+    S.kick_a = f.kick / 255.f;
+    for (int k = 0; k < kLayers; k++) S.L[k].vis = f.vis[k] / 255.f;
+    S.rng = f.rng;
+    paint(f.odd);
+    if (f.status) status();   // when the CrossPad does: its clock's digits and chord turn over together
 }

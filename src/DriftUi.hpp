@@ -15,6 +15,8 @@
 
 #include "lvgl.h"
 
+#include "DriftFeed.hpp"
+
 #include <cstdint>
 
 struct cp_drift_audio_t {
@@ -36,6 +38,8 @@ struct cp_drift_audio_t {
     void (*exit)(void* user);
     /// Something worth keeping changed (scene, mood, layers, X/Y, ...).
     void (*changed)(void* user);
+    /// A frame of the visual was drawn; only while cp_drift_want_frames().
+    void (*frame)(const drift::ScreenFrame& f, void* user);
     void* user;
 };
 
@@ -92,3 +96,13 @@ void cp_drift_rec_failed(void);
 /// full or pulled) and it ends there, @p seconds long -- REC goes off and
 /// the screen keeps saying so until REC is pressed again.
 void cp_drift_rec_ended(bool saved, uint32_t seconds);
+
+/* For a computer that shows this CrossPad. */
+/// A computer follows: hand each frame of the visual to cp_drift_audio_t::frame.
+void cp_drift_want_frames(bool on);
+void cp_drift_get_screen(drift::ScreenState& s);
+/// This screen shows another CrossPad: it decides nothing and moves by that one's frames.
+void cp_drift_set_shown(bool on);
+/// That CrossPad's state, received at @p tick.
+void cp_drift_show(const drift::ScreenState& s, uint32_t tick);
+void cp_drift_show_frame(const drift::ScreenFrame& f);
