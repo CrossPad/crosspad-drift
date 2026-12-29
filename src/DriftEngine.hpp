@@ -96,6 +96,8 @@ public:
     // ── IAudioNode ─────────────────────────────────────────────────────────
     void process(const float* in, float* out, uint32_t frames) override;
     void onPrepare(uint32_t maxFrames, uint32_t sampleRate) override;
+    /// The memory back, when no render is in process() any more; onPrepare() takes it anew.
+    void unload();
     const char* name() const override { return "Drift"; }
 
 private:

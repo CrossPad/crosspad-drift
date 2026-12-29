@@ -37,5 +37,9 @@ if(_drift_srcs)
     set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/DriftEngine.cpp" PROPERTIES COMPILE_OPTIONS -O2)
     # WHOLE_ARCHIVE keeps the REGISTER_APP-generated _register_Drift_app()
     # alive through linking -- main calls it via AppRegistry_InitAll().
+    if(NOT _drift_kit STREQUAL "drift")
+        # A kit with a home screen: the power click goes there.
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE DRIFT_SHARES_KIT=1)
+    endif()
     set_property(TARGET ${COMPONENT_LIB} PROPERTY WHOLE_ARCHIVE ON)
 endif()

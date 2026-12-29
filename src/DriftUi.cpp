@@ -1196,7 +1196,8 @@ void cp_drift_cap_touch(bool down)
 bool cp_drift_back(void)
 {
     LOCKED;
-    if (U.list) show(U.list, false);       // the scene list closes; otherwise there is nothing to go back to
+    if (!U.list || lv_obj_has_flag(U.list, LV_OBJ_FLAG_HIDDEN)) return false;
+    show(U.list, false);
     return true;
 }
 

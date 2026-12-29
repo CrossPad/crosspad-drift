@@ -1045,6 +1045,13 @@ void DriftEngine::onPrepare(uint32_t maxFrames, uint32_t sampleRate)
     ready_ = true;
 }
 
+void DriftEngine::unload()
+{
+    ready_ = false;
+    v_.reset();
+    recRing_.reset();
+}
+
 void DriftEngine::process(const float* in, float* out, uint32_t frames)
 {
     if (!ready_ || !v_) {
