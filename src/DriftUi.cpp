@@ -332,7 +332,11 @@ void poke()
     keys_clickable(true);
 }
 
-void opa_cb(void* o, int32_t v) { lv_obj_set_style_opa((lv_obj_t*)o, (lv_opa_t)v, 0); }
+void opa_cb(void* o, int32_t v)      // in steps: each draws the buttons again
+{
+    v = v ? (v | 15) : 0;
+    if (lv_obj_get_style_opa((lv_obj_t*)o, LV_PART_MAIN) != v) lv_obj_set_style_opa((lv_obj_t*)o, (lv_opa_t)v, 0);
+}
 void fade_to(lv_obj_t* o, lv_opa_t to)
 {
     lv_anim_t a;
