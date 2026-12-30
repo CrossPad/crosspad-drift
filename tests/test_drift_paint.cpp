@@ -85,7 +85,7 @@ TEST_CASE("the places that changed are all of them: the panel shows what a whole
     }
 }
 
-TEST_CASE("a frame like the one before sends nothing, a few small things send only their own places")
+TEST_CASE("a frame like the one before sends nothing, a few small things send only the places around them")
 {
     Panel s;
     Painter::Scene& n = s.p->next;
@@ -101,8 +101,8 @@ TEST_CASE("a frame like the one before sends nothing, a few small things send on
     s.frame();
     for (auto& d : n.rain) d.y = (int16_t)(d.y + 9);
     s.frame();
-    CHECK(s.places == Painter::kRain);
-    CHECK(s.sent < 1000);                      // the rain alone brought the whole screen before
+    CHECK(s.places <= Painter::kRain / 2);     // a place costs more than the sky between two drops
+    CHECK(s.sent < Painter::W * Painter::H / 5);
 }
 
 TEST_CASE("the sky goes from the top colour to the bottom one, no step past the panel's range")

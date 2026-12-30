@@ -11,6 +11,9 @@ namespace {
 constexpr int kDeep = 64;                      // the lattice's colours: 0..255 times this
 constexpr int kReach = 72;                     // a glow ends this far from its middle
 constexpr int kFall = 128;
+/* A place of its own costs LVGL and the panel about what this many pixels more
+ * in another one do (0.65 ms measured on the board, for a raindrop too). */
+constexpr int kJoin = 2000;
 
 /// How strong a glow is by the square of the distance, 0..4080.
 struct Fall {
@@ -84,12 +87,23 @@ void Painter::add(Rect r)
 {
     r = {std::max(r.x1, 0), std::max(r.y1, 0), std::min(r.x2, W - 1), std::min(r.y2, H - 1)};
     if (r.empty()) return;
-    if (rects_ < kRects) rect_[rects_] = r;
-    ++rects_;                                  // past kRects only counted: the bands have it
     for (int b = r.y1 / kBand; b <= r.y2 / kBand; ++b) {
         bandFrom_[b] = std::min(bandFrom_[b], r.x1);
         bandTo_[b] = std::max(bandTo_[b], r.x2);
     }
+    /* Into the place it makes the least bigger; that one may then reach the next. */
+    while (rects_ <= kRects) {
+        int best = kJoin, at = -1;
+        for (int i = 0; i < rects_; ++i) {
+            const int more = area(both(rect_[i], r)) - area(rect_[i]) - area(r);
+            if (more < best) best = more, at = i;
+        }
+        if (at < 0) break;
+        r = both(rect_[at], r);
+        rect_[at] = rect_[--rects_];
+    }
+    if (rects_ < kRects) rect_[rects_] = r;
+    ++rects_;                                  // past kRects only counted: the bands have it
 }
 
 void Painter::compare(const Dot* was, const Dot* now, int n)
@@ -168,7 +182,7 @@ int Painter::commit(Rect* out)
         inBands += (bandTo_[b] - bandFrom_[b] + 1) * kBand;
     }
     for (int i = 0; i < std::min(rects_, kRects); ++i) inRects += area(rect_[i]);
-    if (rects_ <= kRects && inRects < inBands) {
+    if (rects_ <= kRects && inRects + rects_ * kJoin < inBands + bands * kJoin) {
         std::copy(rect_, rect_ + rects_, out);
         return rects_;
     }
