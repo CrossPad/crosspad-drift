@@ -4,12 +4,14 @@
 // (LVGL PROTO/lvgl_drift/cp_drift.c), the layout and the look 1:1; what
 // changed: the generator moved into the engine (a screen timer drifts by a
 // whole frame whenever the panel is busy, ~30 ms), the pads' task no longer
-// touches LVGL, and every object property is set only when it changed --
+// touches LVGL, the visual is painted by hand (DriftPaint.hpp) with LVGL's
+// labels and keys over it, and a property of those is set only when it changed:
 // an LVGL style set invalidates its whole object even when the value is the
-// same, and a visual of ~140 objects redrawn whole every frame keeps the
-// SPI busy all the time.
+// same.
 #include "DriftUi.hpp"
 
+#include "DriftDsp.hpp"
+#include "DriftPaint.hpp"
 #include "DriftTables.hpp"
 
 #include "crosspad-gui/components/touch_gesture.h"
@@ -27,14 +29,10 @@ namespace {
 
 constexpr int W = 320;
 constexpr int H = 240;
-constexpr int HORIZON_Y = 172;
-constexpr int N_STARS = 20;
-constexpr int N_RAIN = 24;
-constexpr int N_GRAIN = 16;
-constexpr int N_SPECK = 8;
-constexpr int N_RING = 4;
-constexpr int WAVE_PTS = 41;
-constexpr int GLOW = 144;            // the drones' glow, an A8 image this many px across
+constexpr int N_STARS = Painter::kStars;
+constexpr int N_RAIN = Painter::kRain;
+constexpr int N_GRAIN = Painter::kGrains;
+constexpr int N_RING = Painter::kRings;
 constexpr uint32_t EVOLVE_MS = 4u * 60u * 1000u;
 constexpr uint32_t IDLE_MS = 5000;
 constexpr int SK_Y = 206;            // the soft keys' row: a press there while hidden only wakes them
@@ -73,13 +71,12 @@ struct State {
 State S;
 
 struct Ui {
-    lv_obj_t *root, *viz, *blob[4], *horizon, *wave[3], *star[N_STARS], *rain[N_RAIN], *grain[N_GRAIN],
-        *speck[N_SPECK], *ring[N_RING];
+    lv_obj_t *root, *viz;
     lv_obj_t *hd, *sn, *md, *st, *rec, *mid, *mid_b, *mid_s, *xy, *sk, *key[5], *list, *row[4], *wake, *wake_b,
-        *tint, *cross_h, *cross_v, *cross_o, *exit;
-    lv_point_precise_t hp[WAVE_PTS], wp[3][WAVE_PTS], chp[2], cvp[2];
-    bool horizon_flat;
+        *cross_h, *cross_v, *cross_o, *exit;
+    lv_point_precise_t chp[2], cvp[2];
     float star_l[N_STARS];
+    int16_t star_x[N_STARS], star_y[N_STARS], grain_x[N_GRAIN];
     int star_next;
     float grain_l[N_GRAIN], grain_y[N_GRAIN];
     int grain_next;
@@ -99,60 +96,30 @@ std::recursive_mutex s_mutex;
 uint32_t rnd() { S.rng ^= S.rng << 13; S.rng ^= S.rng >> 17; S.rng ^= S.rng << 5; return S.rng; }
 float frand() { return (float)(rnd() & 0xFFFF) / 65535.f; }
 int clampi(int v, int a, int b) { return v < a ? a : v > b ? b : v; }
-float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
 lv_color_t C(uint32_t h) { return lv_color_hex(h); }
 uint32_t now() { return lv_tick_get(); }
 
-/* One soft glow, alpha only, made once: every drone draws it recoloured.
- * Three concentric circles a drone up to ~320 px across were a mask
- * computed per pixel for every frame of the visual -- with the drones on,
- * a frame took longer than the frame time and the LVGL thread never let go
- * of core 0 (the CDC verbs and the USB stack starved). An A8 image is a
- * plain alpha blend. */
-uint8_t* s_glowPx = nullptr;
-lv_image_dsc_t s_glow;
+/* The visual's painter, in internal RAM while the screen is up: every pixel goes
+ * through it. */
+Painter* s_painter = nullptr;
 
-void make_glow()
+void free_painter()
 {
-    if (s_glowPx) return;
-    s_glowPx = new (std::nothrow) uint8_t[GLOW * GLOW];
-    if (!s_glowPx) return;
-    const float c = (GLOW - 1) * .5f;
-    for (int y = 0; y < GLOW; y++) {
-        for (int x = 0; x < GLOW; x++) {
-            const float d = sqrtf((x - c) * (x - c) + (y - c) * (y - c)) / c;
-            const float a = d >= 1 ? 0 : expf(-4.f * d * d) - expf(-4.f) * d;
-            s_glowPx[y * GLOW + x] = (uint8_t)clampf(a * 255.f, 0, 255);
-        }
-    }
-    std::memset(&s_glow, 0, sizeof s_glow);
-    s_glow.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_glow.header.cf = LV_COLOR_FORMAT_A8;
-    s_glow.header.w = GLOW;
-    s_glow.header.h = GLOW;
-    s_glow.header.stride = GLOW;
-    s_glow.data = s_glowPx;
-    s_glow.data_size = GLOW * GLOW;
+    if (!s_painter) return;
+    s_painter->~Painter();
+    freeFast(reinterpret_cast<float*>(s_painter));
+    s_painter = nullptr;
+}
+void make_painter()
+{
+    free_painter();
+    if (float* m = allocFast((sizeof(Painter) + sizeof(float) - 1) / sizeof(float))) s_painter = new (m) Painter;
 }
 
 /* Each set only when it changes: see the header comment. */
 void set_pos(lv_obj_t* o, int x, int y)
 {
     if (lv_obj_get_style_x(o, LV_PART_MAIN) != x || lv_obj_get_style_y(o, LV_PART_MAIN) != y) lv_obj_set_pos(o, x, y);
-}
-void set_size(lv_obj_t* o, int w, int h)
-{
-    if (lv_obj_get_style_width(o, LV_PART_MAIN) != w || lv_obj_get_style_height(o, LV_PART_MAIN) != h) lv_obj_set_size(o, w, h);
-}
-void set_bg_opa(lv_obj_t* o, int v)
-{
-    const lv_opa_t a = (lv_opa_t)clampi(v, 0, 255);
-    if (lv_obj_get_style_bg_opa(o, LV_PART_MAIN) != a) lv_obj_set_style_bg_opa(o, a, 0);
-}
-void set_line_opa(lv_obj_t* o, int v)
-{
-    const lv_opa_t a = (lv_opa_t)clampi(v, 0, 255);
-    if (lv_obj_get_style_line_opa(o, LV_PART_MAIN) != a) lv_obj_set_style_line_opa(o, a, 0);
 }
 void show(lv_obj_t* o, bool on)
 {
@@ -217,16 +184,8 @@ void header()
     char b[32];
     std::snprintf(b, sizeof b, "%s  %s", m.key, m.name);
     set_text(U.md, b);
-    lv_obj_set_style_bg_color(U.root, C(sc.bg2), 0);
-    lv_obj_set_style_bg_grad_color(U.root, C(sc.bg), 0);
+    lv_obj_set_style_bg_color(U.viz, C(sc.bg2), 0);   // seen only when there is no memory for the painter
     for (auto* k : U.key) lv_obj_set_style_bg_color(k, C(sc.a), LV_STATE_CHECKED);
-    for (int i = 0; i < 4; i++) lv_obj_set_style_image_recolor(U.blob[i], C(i & 1 ? sc.a : sc.b), 0);
-    lv_obj_set_style_line_color(U.horizon, C(sc.a), 0);
-    for (auto* w : U.wave) lv_obj_set_style_line_color(w, C(sc.b), 0);
-    for (auto* o : U.star) lv_obj_set_style_bg_color(o, C(sc.b), 0);
-    for (auto* o : U.rain) lv_obj_set_style_bg_color(o, C(sc.b), 0);
-    for (auto* o : U.grain) lv_obj_set_style_bg_color(o, C(sc.a), 0);
-    for (auto* o : U.ring) lv_obj_set_style_arc_color(o, C(sc.a), LV_PART_MAIN);
 }
 
 void fmt_t(char* b, size_t n, uint32_t ms)
@@ -403,7 +362,8 @@ void spark(uint8_t type, int x, int y)
     if (type == drift::ScreenFrame::Star) {
         const int i = U.star_next++ % N_STARS;
         U.star_l[i] = 1;
-        set_pos(U.star[i], x, y);
+        U.star_x[i] = (int16_t)x;
+        U.star_y[i] = (int16_t)y;
     } else if (type == drift::ScreenFrame::Ring) {
         const int i = U.ring_next++ % N_RING;
         U.ring_l[i] = 1;
@@ -412,7 +372,7 @@ void spark(uint8_t type, int x, int y)
         const int i = U.grain_next++ % N_GRAIN;
         U.grain_l[i] = 1;
         U.grain_y[i] = (float)y;
-        set_pos(U.grain[i], x, y);
+        U.grain_x[i] = (int16_t)x;
     }
 }
 void viz_star(uint8_t midi)
@@ -495,98 +455,130 @@ void age(float dt)
     }
 }
 
-/* The visual as it stands now; @p odd: a frame the vinyl's specks skip. */
+uint8_t opa(float v) { return (uint8_t)clampi((int)v, 0, 255); }
+
+/* The visual as it stands now; @p odd: a frame the vinyl's specks and the
+ * glows skip -- they move a pixel in three frames, and with them the whole
+ * screen goes to the panel. */
 void paint(bool odd)
 {
+    /* Under the list of scenes or the wake screen the picture holds. */
+    if (!s_painter || !S.awake || !lv_obj_has_flag(U.list, LV_OBJ_FLAG_HIDDEN)) return;
+    Painter::Scene& p = s_painter->next;
+    const Scene& sc = kSceneDefs[S.scene];
     const float br = .45f + S.bright * .75f;
+    p.top = sc.bg2;
+    p.bottom = sc.bg;
+    p.a = sc.a;
+    p.b = sc.b;
+    p.frozen = S.freeze;
 
     /* Drone glows: one each, drifting; brighter with the level and X. */
-    for (int i = 0; i < 4; i++) {
-        const float a = S.L[Warm + i].vis;
-        const int opa = (int)clampf(150 * a * br * (.75f + .5f * S.level) * (.8f + .4f * S.space), 0, 255) & ~7;
-        show(U.blob[i], opa > 0);
-        if (opa <= 0) continue;
-        const int cx = 160 + (int)(sinf(S.vt * .06f + i * 1.7f) * 100), cy = 100 + (int)(cosf(S.vt * .045f + i * 2.3f) * 42);
-        set_pos(U.blob[i], (cx - GLOW / 2) & ~3, (cy - GLOW / 2) & ~3);   // a 144 px redraw: every 4 px, not 2
-        if (lv_obj_get_style_image_opa(U.blob[i], LV_PART_MAIN) != opa) lv_obj_set_style_image_opa(U.blob[i], (lv_opa_t)opa, 0);
+    for (int i = 0; i < 4 && !odd; i++) {
+        p.glow[i].opa = opa(150 * S.L[Warm + i].vis * br * (.75f + .5f * S.level) * (.8f + .4f * S.space));
+        p.glow[i].x = 160 + sinf(S.vt * .06f + i * 1.7f) * 100;
+        p.glow[i].y = 100 + cosf(S.vt * .045f + i * 2.3f) * 42;
     }
 
-    /* Rain. */
     const float rn = S.L[Rain].vis;
     for (int i = 0; i < N_RAIN; i++) {
-        show(U.rain[i], rn >= .01f);
+        p.rain[i].opa = rn < .01f ? 0 : opa(100 * rn);
         if (rn < .01f) continue;
         const float* r = U.rain_seed[i];
         const int y = (int)fmodf(r[1] * 260 + S.vt * (150 + r[2] * 80), 270) - 20;
-        set_pos(U.rain[i], (int)fmodf(r[0] * 360 - y * .18f + 360, 360) - 20, y);
-        set_bg_opa(U.rain[i], (int)(100 * rn));
+        p.rain[i] = {(int16_t)((int)fmodf(r[0] * 360 - y * .18f + 360, 360) - 20), (int16_t)y, 1, 9, p.rain[i].opa, 0};
     }
 
-    /* Vinyl specks. */
     const float vy = S.L[Vinyl].vis;
-    for (auto* sp : U.speck) {
+    for (auto& d : p.speck) {
         if (odd) break;
-        const bool v = vy > .01f && frand() < .5f;
-        show(sp, v);
-        if (v) {
-            set_pos(sp, rnd() % W, rnd() % H);
-            set_bg_opa(sp, (int)(90 * vy));
+        d.opa = 0;
+        if (vy > .01f && frand() < .5f) {
+            const int x = (int)(rnd() % W), y = (int)(rnd() % H);
+            d = {(int16_t)x, (int16_t)y, 1, 1, opa(90 * vy), 0};
         }
     }
 
-    /* The horizon thumps with the kick. */
-    if (S.kick_a > 0.01f || !U.horizon_flat) {
-        U.horizon_flat = S.kick_a <= 0.01f;
-        for (int i = 0; i < WAVE_PTS; i++) {
-            const float x = i * 8.f;
-            U.hp[i].x = x;
-            U.hp[i].y = U.horizon_flat ? HORIZON_Y
-                                       : HORIZON_Y + sinf(x * .06f - S.vt * 3) * S.kick_a * 7 * expf(-fabsf(x - 160) / 90);
-        }
-        lv_line_set_points(U.horizon, U.hp, WAVE_PTS);
-        set_line_opa(U.horizon, (int)(90 + S.kick_a * 100));
+    /* The horizon thumps with the kick; under it the sea. */
+    const float kick = S.kick_a > .01f ? S.kick_a : 0;
+    p.curve[0].opa = opa(90 + kick * 100);
+    for (int i = 0; i < Painter::kPoints; i++) {
+        const float x = (float)(i * Painter::kStep);
+        const float up = kick > 0 ? sinf(x * .06f - S.vt * 3) * kick * 7 * expf(-fabsf(x - 160) / 90) : 0;
+        p.curve[0].y[i] = (int16_t)((Painter::kHorizon + up) * Painter::kUnit);
     }
-
-    /* The sea. */
     const float se = S.L[Sea].vis;
     for (int k = 0; k < 3; k++) {
-        show(U.wave[k], se >= .01f);
-        if (se < .01f) continue;
-        for (int i = 0; i < WAVE_PTS; i++) {
-            const float x = i * 8.f;
-            U.wp[k][i].x = x;
-            U.wp[k][i].y = (float)(int)(186 + k * 11 + sinf(x * .025f + S.vt * (.5f + k * .13f) + k) * 4);
+        Painter::Curve& c = p.curve[1 + k];
+        c.opa = se < .01f ? 0 : opa((90 - k * 20) * se);
+        for (int i = 0; i < Painter::kPoints && c.opa; i++) {
+            c.y[i] = (int16_t)((186 + k * 11 + sinf(i * Painter::kStep * .025f + S.vt * (.5f + k * .13f) + k) * 4) * Painter::kUnit);
         }
-        lv_line_set_points(U.wave[k], U.wp[k], WAVE_PTS);
-        set_line_opa(U.wave[k], (int)((90 - k * 20) * se));
     }
 
     /* Stars (melody notes), rings (the heart), grains (the seed). */
     for (int i = 0; i < N_STARS; i++) {
-        show(U.star[i], U.star_l[i] > 0);
-        if (U.star_l[i] <= 0) continue;
-        const int sz = 2 + (int)(U.star_l[i] * 4);
-        set_size(U.star[i], sz, sz);
-        set_bg_opa(U.star[i], (int)(255 * U.star_l[i]) & ~7);
+        const float l = U.star_l[i];
+        const uint8_t sz = (uint8_t)(2 + (int)(l * 4));
+        p.star[i] = {U.star_x[i], U.star_y[i], sz, sz, (uint8_t)(opa(255 * l) & ~7), 1};
     }
     for (int i = 0; i < N_RING; i++) {
-        show(U.ring[i], U.ring_l[i] > 0);
-        if (U.ring_l[i] <= 0) continue;
-        const int r = (int)U.ring_r[i];
-        set_size(U.ring[i], r * 2, r * 2);
-        set_pos(U.ring[i], 160 - r, HORIZON_Y - r);
-        const lv_opa_t ao = (lv_opa_t)((int)(128 * U.ring_l[i]) & ~7);
-        if (lv_obj_get_style_arc_opa(U.ring[i], LV_PART_MAIN) != ao) lv_obj_set_style_arc_opa(U.ring[i], ao, LV_PART_MAIN);
+        p.ring[i].opa = U.ring_l[i] > 0 ? opa(128 * U.ring_l[i]) : 0;
+        p.ring[i].r = U.ring_r[i];
     }
     for (int i = 0; i < N_GRAIN; i++) {
-        show(U.grain[i], U.grain_l[i] > 0);
-        if (U.grain_l[i] <= 0) continue;
-        set_pos(U.grain[i], lv_obj_get_style_x(U.grain[i], LV_PART_MAIN), (int)U.grain_y[i]);
-        set_bg_opa(U.grain[i], (int)(200 * U.grain_l[i]) & ~7);
+        const float l = U.grain_l[i];
+        p.grain[i] = {U.grain_x[i], (int16_t)U.grain_y[i], 2, 2, (uint8_t)(l > 0 ? opa(200 * l) & ~7 : 0), 0};
     }
-    show(U.tint, S.freeze);
+
+    Rect changed[Painter::kRects];
+    lv_area_t o;
+    lv_obj_get_coords(U.viz, &o);
+    for (int i = 0, n = s_painter->commit(changed); i < n; i++) {
+        const Rect& r = changed[i];
+        const lv_area_t a = {(int32_t)(o.x1 + r.x1), (int32_t)(o.y1 + r.y1), (int32_t)(o.x1 + r.x2), (int32_t)(o.y1 + r.y2)};
+        lv_obj_invalidate_area(U.viz, &a);
+    }
 }
 
+/* Comes before LVGL's own drawing of the stage and instead of it: the stage
+ * has a solid background only to be known as covering what is under it. */
+void on_draw(lv_event_t* e)
+{
+    if (!s_painter) return;
+    lv_layer_t* l = lv_event_get_layer(e);
+    lv_event_stop_processing(e);
+    lv_area_t o;
+    lv_obj_get_coords(U.viz, &o);
+    const lv_area_t& c = l->_clip_area;
+    const int x1 = LV_MAX(c.x1 - o.x1, 0), x2 = LV_MIN(c.x2 - o.x1, W - 1), y1 = LV_MAX(c.y1 - o.y1, 0),
+              y2 = LV_MIN(c.y2 - o.y1, H - 1);
+    if (x1 > x2 || y1 > y2) return;
+    // What is under the stage and waits to be drawn, first.
+    while (l->draw_task_head) {
+        lv_draw_dispatch_wait_for_request();
+        if (!lv_draw_dispatch_layer(lv_obj_get_display(U.viz), l)) {
+            lv_draw_wait_for_finish();
+            lv_draw_dispatch_request();
+        }
+    }
+    const int size = lv_color_format_get_size(l->color_format), n = x2 - x1 + 1;
+    for (int y = y1; y <= y2; ++y) {
+        const uint16_t* px = s_painter->row(y, x1, x2);
+        auto* to = static_cast<uint8_t*>(lv_draw_layer_go_to_xy(l, o.x1 + x1 - l->buf_area.x1, o.y1 + y - l->buf_area.y1));
+        if (size == 2) {
+            std::memcpy(to, px, (size_t)n * 2);
+            continue;
+        }
+        for (int x = 0; x < n; ++x, to += size) {       // 24 or 32 bits: the simulator, a screenshot
+            const uint16_t p = px[x];
+            to[0] = (uint8_t)((p & 31) * 255 / 31);
+            to[1] = (uint8_t)((p >> 5 & 63) * 255 / 63);
+            to[2] = (uint8_t)((p >> 11) * 255 / 31);
+            if (size == 4) to[3] = 255;
+        }
+    }
+}
 
 void viz_tick(lv_timer_t*)
 {
@@ -662,12 +654,8 @@ void xy_ev(lv_event_t* e)
     std::snprintf(b, sizeof b, "BRIGHT %d  \xC2\xB7  SPACE %d", (int)(S.bright * 100), (int)(S.space * 100));
     set_text(U.xy, b);
     show(U.xy, true);
-    U.chp[0] = {0, (lv_value_precise_t)p.y};
-    U.chp[1] = {W, (lv_value_precise_t)p.y};
-    U.cvp[0] = {(lv_value_precise_t)p.x, 0};
-    U.cvp[1] = {(lv_value_precise_t)p.x, H};
-    lv_line_set_points(U.cross_h, U.chp, 2);
-    lv_line_set_points(U.cross_v, U.cvp, 2);
+    set_pos(U.cross_h, 0, p.y);
+    set_pos(U.cross_v, p.x, 0);
     set_pos(U.cross_o, p.x - 13, p.y - 13);
     show(U.cross_h, true);
     show(U.cross_v, true);
@@ -786,6 +774,7 @@ void forget_screen()
     if (U.gen_t) lv_timer_delete(U.gen_t);
     if (U.viz_t) lv_timer_delete(U.viz_t);
     std::memset(&U, 0, sizeof U);
+    free_painter();
 }
 void root_gone(lv_event_t* e)
 {
@@ -822,8 +811,6 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
     U.root = lv_obj_create(parent);
     lv_obj_remove_style_all(U.root);
     lv_obj_set_size(U.root, W, H);
-    lv_obj_set_style_bg_opa(U.root, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_grad_dir(U.root, LV_GRAD_DIR_VER, 0);
     lv_obj_remove_flag(U.root, LV_OBJ_FLAG_SCROLLABLE);
 
     U.viz = lv_obj_create(U.root);
@@ -835,56 +822,11 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
      * swipe (the FX Pad's lesson). */
     lv_obj_add_flag(U.viz, crosspad_gui::kDragsHorizontal);
     lv_obj_add_event_cb(U.viz, xy_ev, LV_EVENT_ALL, nullptr);
-    make_glow();
-    for (auto*& o : U.blob) {
-        o = lv_image_create(U.viz);
-        if (s_glowPx) lv_image_set_src(o, &s_glow);
-        lv_obj_set_style_image_recolor_opa(o, LV_OPA_COVER, 0);
-        lv_obj_set_style_image_opa(o, 0, 0);
-        lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-    }
+    make_painter();
+    lv_obj_set_style_bg_opa(U.viz, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(U.viz, on_draw, (lv_event_code_t)(LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS), nullptr);
     S.rain = rnd();
     seed_rain(S.rain);
-    for (int i = 0; i < N_RAIN; i++) {
-        U.rain[i] = box(U.viz, 0, 0, 1, 9, 0);
-        lv_obj_add_flag(U.rain[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    for (auto*& o : U.speck) {
-        o = box(U.viz, 0, 0, 1, 1, 0);
-        lv_obj_set_style_bg_color(o, C(0xFFFFFF), 0);
-        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-    }
-    U.horizon = line(U.viz, 1, 0xFFFFFF);
-    for (auto*& w : U.wave) {
-        w = line(U.viz, 1, 0xFFFFFF);
-        lv_obj_add_flag(w, LV_OBJ_FLAG_HIDDEN);
-    }
-    for (auto*& r : U.ring) {
-        r = lv_arc_create(U.viz);
-        lv_obj_remove_style(r, nullptr, LV_PART_KNOB);
-        lv_obj_remove_style(r, nullptr, LV_PART_INDICATOR);
-        lv_arc_set_bg_angles(r, 180, 360);
-        lv_obj_set_style_arc_width(r, 2, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(r, 0, 0);
-        lv_obj_set_style_bg_opa(r, 0, 0);
-        lv_obj_set_style_border_width(r, 0, 0);
-        lv_obj_remove_flag(r, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
-    }
-    for (auto*& o : U.star) {
-        o = box(U.viz, 0, 0, 2, 2, LV_RADIUS_CIRCLE);
-        lv_obj_set_style_bg_opa(o, 0, 0);
-        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-    }
-    for (auto*& o : U.grain) {
-        o = box(U.viz, 0, 0, 2, 2, 0);
-        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-    }
-    U.tint = box(U.viz, 0, 0, W, H, 0);
-    lv_obj_set_style_bg_color(U.tint, C(0x4EA6D3), 0);
-    lv_obj_set_style_bg_opa(U.tint, 20, 0);
-    lv_obj_add_flag(U.tint, LV_OBJ_FLAG_HIDDEN);
     U.cross_h = line(U.viz, 1, 0xFFFFFF);
     U.cross_v = line(U.viz, 1, 0xFFFFFF);
     for (auto* l : {U.cross_h, U.cross_v}) {
@@ -893,6 +835,10 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
         lv_obj_set_style_line_dash_gap(l, 4, 0);
         lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
     }
+    U.chp[1] = {W, 0};
+    U.cvp[1] = {0, H};
+    lv_line_set_points(U.cross_h, U.chp, 2);
+    lv_line_set_points(U.cross_v, U.cvp, 2);
     U.cross_o = box(U.viz, 0, 0, 26, 26, LV_RADIUS_CIRCLE);
     lv_obj_set_style_bg_opa(U.cross_o, 0, 0);
     lv_obj_set_style_border_width(U.cross_o, 2, 0);
@@ -1029,7 +975,6 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
     header();
     status();
     U.viz_last = now();
-    U.horizon_flat = false;
     U.gen_t = lv_timer_create(gen_tick, 50, nullptr);
     U.viz_t = lv_timer_create(viz_tick, VIZ_MS, nullptr);
     lv_obj_add_event_cb(U.root, root_gone, LV_EVENT_DELETE, nullptr);

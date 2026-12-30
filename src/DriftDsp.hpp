@@ -7,6 +7,7 @@
 // FxEngine.cpp), measured there on the board.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -61,6 +62,15 @@ inline float* allocFast(uint32_t n)
     return new (std::nothrow) float[n];
 #endif
 }
+/// Floats that may as well be in PSRAM; freeFast() frees them.
+inline float* allocSlow(uint32_t n)
+{
+#if defined(ESP_PLATFORM)
+    return (float*)heap_caps_malloc_prefer(n * sizeof(float), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_8BIT);
+#else
+    return new (std::nothrow) float[n];
+#endif
+}
 inline void freeFast(float* p)
 {
 #if defined(ESP_PLATFORM)
@@ -79,8 +89,29 @@ inline float polyBlep(float t, float dt)
     return 0.0f;
 }
 inline float saw(float p, float dt) { return 2.0f * p - 1.0f - polyBlep(p, dt); }
+/// The same with 1 / dt at hand: a division is a library call on the board.
+inline float saw(float p, float dt, float perDt)
+{
+    float y = 2.0f * p - 1.0f;
+    if (p < dt) { const float t = p * perDt; y -= t + t - t * t - 1.0f; }
+    else if (p > 1.0f - dt) { const float t = (p - 1.0f) * perDt; y -= t * t + t + t + 1.0f; }
+    return y;
+}
 
 inline float midiHz(float m) { return 440.0f * std::exp2((m - 69.0f) / 12.0f); }
+
+/// midiHz() for what glides and is asked for in every block: within 0.01 cent.
+inline float midiHzFast(float m)
+{
+    const float x = (m - 69.0f) * (1.0f / 12.0f) + 32.0f;       // above 0 for any note
+    const int n = (int)x;
+    const float f = (x - (float)n - 0.5f) * 0.69314718f;        // e^f, f within +-0.35
+    const float e = 1.0f + f * (1.0f + f * (0.5f + f * (0.16666667f + f * (0.041666667f + f * (0.0083333333f + f * 0.0013888889f)))));
+    const uint32_t bits = (uint32_t)(n - 32 + 127) << 23;
+    float two;
+    std::memcpy(&two, &bits, sizeof two);
+    return 440.0f * 1.41421356f * two * e;
+}
 
 /// xorshift32: noise and dice, per engine (never shared across threads).
 struct Rng {
@@ -101,10 +132,15 @@ struct OnePole {
 /// Andrew Simper's trapezoidal state-variable filter.
 struct Svf {
     float ic1 = 0.0f, ic2 = 0.0f;
-    float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, k = 2.0f;
+    float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, k = 2.0f, g = 0.0f;
     void set(float hz, float res, float rate)
     {
-        const float g = std::tan(kPi * clampf(hz, 10.0f, rate * 0.45f) / rate);
+        g = std::tan(kPi * clampf(hz, 10.0f, rate * 0.45f) / rate);
+        shape(res);
+    }
+    /// A new resonance where it is tuned.
+    void shape(float res)
+    {
         k = 2.0f - 2.0f * clampf(res, 0.0f, 0.98f);
         a1 = 1.0f / (1.0f + g * (g + k));
         a2 = g * a1;
@@ -150,9 +186,10 @@ public:
         if (++pos_ == len_) pos_ = 0;
     }
     /// @p d samples back from the last write, 1 .. length-2, fractional.
-    float read(float d) const
+    float read(float d) const { return at(clampf(d, 1.0f, (float)(len_ - 2))); }
+    /// The same for a @p d known to be in there.
+    float at(float d) const
     {
-        d = clampf(d, 1.0f, (float)(len_ - 2));
         const uint32_t di = (uint32_t)d;
         const float f = d - (float)di;
         uint32_t i0 = pos_ + len_ - di;
@@ -166,8 +203,9 @@ private:
     uint32_t len_ = 0, pos_ = 0;
 };
 
-/// A ring of floats exactly as long as it needs (no power-of-two waste: it
-/// lives in internal RAM, allocFast()).
+/// A ring of floats exactly as long as its delay, read and written a run at a
+/// time: what goes in comes out @p len samples later. A run is never longer
+/// than the delay.
 struct Ring {
     float* b = nullptr;
     uint32_t len = 0, pos = 0;
@@ -175,23 +213,27 @@ struct Ring {
     Ring(const Ring&) = delete;
     Ring& operator=(const Ring&) = delete;
     ~Ring() { if (b) freeFast(b); }
-    bool init(uint32_t minLen)
+    bool init(uint32_t n, bool fast)
     {
-        len = minLen + 1;
-        b = allocFast(len);
+        len = n;
+        b = fast ? allocFast(len) : allocSlow(len);
         if (!b) return false;
         std::memset(b, 0, len * sizeof(float));
         return true;
     }
-    float tap(uint32_t d) const
+    void read(float* to, uint32_t n) const
     {
-        const uint32_t i = pos >= d ? pos - d : pos + len - d;
-        return b[i];
+        const uint32_t a = std::min(n, len - pos);
+        std::memcpy(to, b + pos, a * sizeof(float));
+        std::memcpy(to + a, b, (n - a) * sizeof(float));
     }
-    void write(float v)
+    void write(const float* from, uint32_t n)
     {
-        b[pos] = v;
-        if (++pos == len) pos = 0;
+        const uint32_t a = std::min(n, len - pos);
+        std::memcpy(b + pos, from, a * sizeof(float));
+        std::memcpy(b, from + a, (n - a) * sizeof(float));
+        pos += n;
+        if (pos >= len) pos -= len;
     }
 };
 
@@ -199,9 +241,12 @@ struct Ring {
 /// network with damping in every line, run at half the sample rate (the
 /// input averaged over each pair of frames, the output interpolated back).
 /// Line lengths here are the FX Pad's times two: a wider, slower room for
-/// tails of ten seconds and more.
+/// tails of ten seconds and more. In runs of up to 32, a stage after the
+/// other: every delay in it is longer than that, and the long lines (28 kB)
+/// can so be in PSRAM -- a run is two or three cache lines of each.
 class Reverb {
 public:
+    static constexpr uint32_t kMost = 64;      // frames a call
     bool init(float rate)
     {
         rate_ = rate * 0.5f;
@@ -209,9 +254,7 @@ public:
         static const uint32_t kAp[4] = {142, 107, 379, 277};
         static const uint32_t kLine[4] = {1427, 1601, 1867, 2053};
         for (int i = 0; i < 4; ++i) {
-            apLen_[i] = (uint32_t)(kAp[i] * s);
-            len_[i] = (uint32_t)(kLine[i] * s);
-            if (!ap_[i].init(apLen_[i]) || !line_[i].init(len_[i])) return false;
+            if (!ap_[i].init((uint32_t)(kAp[i] * s), true) || !line_[i].init((uint32_t)(kLine[i] * s), false)) return false;
         }
         return true;
     }
@@ -219,47 +262,82 @@ public:
     void setDecay(float rt60)
     {
         for (int i = 0; i < 4; ++i) {
-            g_[i] = rt60 <= 0.0f ? 1.0f : std::pow(10.0f, -3.0f * (float)len_[i] / (rt60 * rate_));
+            g_[i] = rt60 <= 0.0f ? 1.0f : std::pow(10.0f, -3.0f * (float)line_[i].len / (rt60 * rate_));
         }
     }
     void setDamp(float hz) { for (auto& l : lp_) l.setHz(hz, rate_); }
-    void tick(float in, float& l, float& r)
+    /// @p n frames, at most kMost.
+    void process(const float* in, float* l, float* r, uint32_t n)
     {
-        if (!odd_) {
-            odd_ = true;
-            acc_ = in;
-            l = 0.5f * (pl_ + cl_);
-            r = 0.5f * (pr_ + cr_);
-            return;
+        constexpr uint32_t kRun = kMost / 2 + 1;
+        float x[kRun], a[kRun], b[kRun];
+        uint32_t h = 0;
+        float acc = acc_;
+        bool odd = odd_;
+        for (uint32_t i = 0; i < n; ++i, odd = !odd) {
+            if (odd) x[h++] = 0.5f * (acc + in[i]);
+            else acc = in[i];
         }
-        odd_ = false;
-        pl_ = cl_;
-        pr_ = cr_;
-        tank(0.5f * (acc_ + in), cl_, cr_);
-        l = pl_;
-        r = pr_;
+        acc_ = acc;
+        if (h) tank(x, a, b, h);
+        odd = odd_;
+        float pl = pl_, pr = pr_, cl = cl_, cr = cr_;
+        for (uint32_t i = 0, k = 0; i < n; ++i, odd = !odd) {
+            if (!odd) {
+                l[i] = 0.5f * (pl + cl);
+                r[i] = 0.5f * (pr + cr);
+                continue;
+            }
+            l[i] = pl = cl;
+            r[i] = pr = cr;
+            cl = a[k];
+            cr = b[k++];
+        }
+        pl_ = pl, pr_ = pr, cl_ = cl, cr_ = cr;
+        odd_ = odd;
     }
 
 private:
-    void tank(float x, float& l, float& r)
+    void tank(float* x, float* l, float* r, uint32_t n)
     {
-        for (int i = 0; i < 4; ++i) {
-            const float z = ap_[i].tap(apLen_[i]);
-            const float y = z - 0.65f * x;
-            ap_[i].write(x + 0.65f * y);
-            x = y;
+        constexpr uint32_t kRun = kMost / 2 + 1;
+        float y[4][kRun];
+        float* z = y[0];
+        for (auto& ap : ap_) {
+            ap.read(z, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                const float v = z[i] - 0.65f * x[i];
+                z[i] = x[i] + 0.65f * v;
+                x[i] = v;
+            }
+            ap.write(z, n);
         }
-        float y[4];
-        for (int i = 0; i < 4; ++i) y[i] = lp_[i].lp(line_[i].tap(len_[i])) * g_[i];
-        const float h = 0.5f * (y[0] + y[1] + y[2] + y[3]);
-        for (int i = 0; i < 4; ++i) line_[i].write(y[i] - h + x + 1e-20f);
-        l = 0.7f * (y[0] - y[2]) + 0.3f * y[1];
-        r = 0.7f * (y[1] - y[3]) + 0.3f * y[2];
+        for (int k = 0; k < 4; ++k) {
+            float* o = y[k];
+            line_[k].read(o, n);
+            const float a = lp_[k].a, g = g_[k];
+            float s = lp_[k].z;
+            for (uint32_t i = 0; i < n; ++i) {
+                s += a * (o[i] - s);
+                o[i] = s * g;
+            }
+            lp_[k].z = s;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            const float a = y[0][i], b = y[1][i], c = y[2][i], d = y[3][i];
+            const float h = x[i] + 1e-20f - 0.5f * (a + b + c + d);
+            l[i] = 0.7f * (a - c) + 0.3f * b;
+            r[i] = 0.7f * (b - d) + 0.3f * c;
+            y[0][i] = a + h;
+            y[1][i] = b + h;
+            y[2][i] = c + h;
+            y[3][i] = d + h;
+        }
+        for (int k = 0; k < 4; ++k) line_[k].write(y[k], n);
     }
 
     Ring ap_[4], line_[4];
     OnePole lp_[4];
-    uint32_t apLen_[4] = {}, len_[4] = {};
     float g_[4] = {};
     float rate_ = 22050.0f;
     bool odd_ = false;

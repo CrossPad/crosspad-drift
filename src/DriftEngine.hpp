@@ -35,6 +35,7 @@ struct Event {
 };
 
 class Voices;
+struct VoicesGone { void operator()(Voices* v) const; };
 
 class DriftEngine final : public crosspad::IAudioNode {
 public:
@@ -130,7 +131,7 @@ private:
     std::unique_ptr<int16_t[]> recRing_;
     std::atomic<uint32_t> recW_{0}, recR_{0};
 
-    std::unique_ptr<Voices> v_;
+    std::unique_ptr<Voices, VoicesGone> v_;
     uint32_t rate_ = 0;
     bool ready_ = false;
 };

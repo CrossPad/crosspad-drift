@@ -28,8 +28,10 @@ add_executable(crosspad_drift_tests
     test_drift_engine.cpp
     test_drift_rec.cpp
     test_drift_feed.cpp
+    test_drift_paint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/DriftFeed.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/DriftEngine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/DriftPaint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/DriftRec.cpp
     ${CROSSPAD_CORE_DIR}/src/audio/WavWriter.cpp
 )
