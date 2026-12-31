@@ -17,8 +17,9 @@ constexpr float kFadeInSec = 3.0f;
 constexpr float kFadeOutSec = 4.5f;
 constexpr float kSeedSec = 3.0f;
 constexpr float kDelaySec = 2.5f;
+constexpr float kGone = 1e-6f;        // a partial below this is not worked out
 constexpr float kSilent = 3e-4f;      // a decaying voice below this is done
-constexpr uint32_t kChunk = 256;      // the scratch buffers' length; longer blocks go in pieces
+constexpr uint32_t kChunk = Reverb::kMost;   // the scratch buffers' length; longer blocks go in pieces
 
 /// exp(-1 / (tau * rate)): the per-sample multiplier of an exponential decay.
 inline float decayMul(float tauSec, float rate) { return std::exp(-1.0f / (tauSec * rate)); }
@@ -26,13 +27,13 @@ inline float decayMul(float tauSec, float rate) { return std::exp(-1.0f / (tauSe
 /// One voice of the chord: where it is in pitch (MIDI, gliding in a straight
 /// line of pitch), and the state each drone keeps for it.
 struct ChordVoice {
-    float midi = 60.0f, target = 60.0f;
+    float midi = 60.0f, target = 60.0f, was = -1.0f;    // was: the pitch inc is for
     float inc = 0.0f;               // per-sample phase increment at midi
     float wph[2] = {};              // warm: two saws
     float sph[2] = {};              // strings: two saws
     float gl = 0.7f, gr = 0.7f;     // pan
     Svf res[2];                     // noise: resonators on the note and its octave
-    float resGain[2] = {};
+    float resGain[2] = {}, resHz[2] = {60.0f, 120.0f}, resMidi = -1.0f;
 };
 
 struct Mel {
@@ -77,7 +78,8 @@ inline void panGains(float pan, float& l, float& r)
 } // namespace
 
 /// Everything the render thread owns. Built once in onPrepare(), never
-/// touched by another thread.
+/// touched by another thread. In internal RAM (allocFast), the scratch with
+/// it: all of it is touched in every block.
 class Voices {
 public:
     explicit Voices(DriftEngine& e) : e_(e) {}
@@ -85,10 +87,6 @@ public:
     bool init(uint32_t rate)
     {
         rate_ = (float)rate;
-        for (auto* b : {&dL_, &dR_, &mL_, &mR_, &rv_, &tL_, &tR_, &hL_, &hR_, &hV_}) {
-            b->reset(new (std::nothrow) float[kChunk]);
-            if (!*b) return false;
-        }
         const uint32_t seedLen = (uint32_t)(kSeedSec * rate_);
         seed_.reset(new (std::nothrow) float[seedLen]);
         take_.reset(new (std::nothrow) float[seedLen]);
@@ -107,6 +105,7 @@ public:
             panGains(kPan[v], cv_[v].gl, cv_[v].gr);
             cv_[v].midi = cv_[v].target = kStart[v];
         }
+        for (auto& side : strLp_) for (auto& lp : side) lp.setHz(2800.0f, 0.5f * rate_);
         dlyFb_[0].setHz(3500.0f, rate_);
         dlyFb_[1].setHz(3500.0f, rate_);
         vinylHiss_.setHz(3000.0f, rate_);
@@ -126,6 +125,7 @@ private:
     void harmony();
     void voiceChord(bool snap);
     void nextChord();
+    void tuneNoise(float k);
     int rootDegree() const { return kChordRoot[rootIdx_]; }
     void step();
     void spawnMel(uint8_t layer, uint8_t midi, float vel);
@@ -142,7 +142,7 @@ private:
     float rate_ = 44100.0f;
     Rng rng_;
 
-    std::unique_ptr<float[]> dL_, dR_, mL_, mR_, rv_;
+    float dL_[kChunk], dR_[kChunk], mL_[kChunk], mR_[kChunk], rv_[kChunk], wL_[kChunk], wR_[kChunk];
 
     float gain_[kLayers] = {};
 
@@ -154,11 +154,14 @@ private:
     ChordVoice cv_[kChordVoices];
     int rootIdx_ = 0, stack_ = 0;
     float glideTau_ = 0.0f;         // the voices' glide time constant, s; 0 = jump
+    float glideFor_ = -1.0f, glideK_ = 1.0f;
     double morphAcc_ = 0.0;
     float subMidi_ = 36.0f, subTarget_ = 36.0f, subPh_ = 0.0f;
     float warmLfo_ = 0.0f, vib_[2] = {}, noiseLfo_ = 0.0f, noiseK_ = -1.0f;
+    int noiseTurn_ = 0;             // the voice whose resonators follow its pitch next
     OnePole warmLp_[2][2], strLp_[2][2];
-    std::unique_ptr<float[]> tL_, tR_, hL_, hR_, hV_;
+    static constexpr uint32_t kHalf = kChunk / 2 + 1;
+    float tL_[kHalf], tR_[kHalf], hL_[kHalf], hR_[kHalf], hV_[kHalf];
     float upL_ = 0.0f, upR_ = 0.0f, upV_ = 0.0f;
     bool voiced_ = false;
 
@@ -452,29 +455,45 @@ void Voices::step()
  * board is what kept the render inside its block with the drones on. */
 void Voices::renderChord(uint32_t n, float blockSec)
 {
-    const float gk = glideTau_ > 0.0f ? 1.0f - std::exp(-blockSec / glideTau_) : 1.0f;
     const float rateH = 0.5f * rate_;
-    bool moving = false;
-    for (auto& v : cv_) {
-        moving |= std::fabs(v.target - v.midi) > 1e-3f;
-        v.midi += (v.target - v.midi) * gk;
-        v.inc = midiHz(v.midi) / rateH;
+    if (glideTau_ != glideFor_) {
+        glideFor_ = glideTau_;
+        glideK_ = glideTau_ > 0.0f ? 1.0f - std::exp(-blockSec / glideTau_) : 1.0f;
     }
-    subMidi_ += (subTarget_ - subMidi_) * gk;
+    for (auto& v : cv_) {
+        v.midi += (v.target - v.midi) * glideK_;
+        if (v.midi == v.was) continue;
+        v.was = v.midi;
+        v.inc = midiHzFast(v.midi) / rateH;
+    }
+    subMidi_ += (subTarget_ - subMidi_) * glideK_;
 
     bool any = false;
     for (int l = Warm; l <= Sub; ++l) any |= active(l);
     if (!any) return;
 
     const uint32_t h = (n + 1) / 2;
-    float* HL = hL_.get();
-    float* HR = hR_.get();
-    float* HV = hV_.get();
-    float* TL = tL_.get();
-    float* TR = tR_.get();
+    float *const HL = hL_, *const HR = hR_, *const HV = hV_, *const TL = tL_, *const TR = tR_;
     std::memset(HL, 0, h * sizeof(float));
     std::memset(HR, 0, h * sizeof(float));
     std::memset(HV, 0, h * sizeof(float));
+
+    /* Two one-poles each side over TL / TR, and into the sum. */
+    const auto through = [&](OnePole (&f)[2][2], float g, float send) {
+        const float a = f[0][0].a;
+        float l0 = f[0][0].z, l1 = f[0][1].z, r0 = f[1][0].z, r1 = f[1][1].z;
+        for (uint32_t s = 0; s < h; ++s) {
+            l0 += a * (TL[s] - l0);
+            l1 += a * (l0 - l1);
+            r0 += a * (TR[s] - r0);
+            r1 += a * (r0 - r1);
+            const float l = l1 * g, r = r1 * g;
+            HL[s] += l;
+            HR[s] += r;
+            HV[s] += send * (l + r);
+        }
+        f[0][0].z = l0, f[0][1].z = l1, f[1][0].z = r0, f[1][1].z = r1;
+    };
 
     /* Warm: two detuned saws a voice under a two-pole low pass that breathes
      * -- plain saws: the low pass is far below where they would alias. */
@@ -482,29 +501,21 @@ void Voices::renderChord(uint32_t n, float blockSec)
         std::memset(TL, 0, h * sizeof(float));
         std::memset(TR, 0, h * sizeof(float));
         for (auto& v : cv_) {
-            const float i0 = v.inc * 1.0035f, i1 = v.inc * 0.9965f;
+            const float i0 = v.inc * 1.0035f, i1 = v.inc * 0.9965f, gl = v.gl, gr = v.gr;
             float p0 = v.wph[0], p1 = v.wph[1];
             for (uint32_t s = 0; s < h; ++s) {
                 p0 += i0; if (p0 >= 1.0f) p0 -= 1.0f;
                 p1 += i1; if (p1 >= 1.0f) p1 -= 1.0f;
                 const float x = p0 + p1 - 1.0f;
-                TL[s] += x * v.gl;
-                TR[s] += x * v.gr;
+                TL[s] += x * gl;
+                TR[s] += x * gr;
             }
             v.wph[0] = p0;
             v.wph[1] = p1;
         }
         warmLfo_ = wrap1(warmLfo_ + 0.04f * blockSec);
-        const float hz = 750.0f + 450.0f * sin2pi(warmLfo_);
-        for (auto& side : warmLp_) for (auto& lp : side) lp.setHz(hz, rateH);
-        const float g = gain_[Warm] * 0.15f;
-        for (uint32_t s = 0; s < h; ++s) {
-            const float l = warmLp_[0][1].lp(warmLp_[0][0].lp(TL[s])) * g;
-            const float r = warmLp_[1][1].lp(warmLp_[1][0].lp(TR[s])) * g;
-            HL[s] += l;
-            HR[s] += r;
-            HV[s] += 0.55f * (l + r);
-        }
+        warmLp_[0][0].setHz(750.0f + 450.0f * sin2pi(warmLfo_), rateH);
+        through(warmLp_, gain_[Warm] * 0.15f, 0.55f);
     }
 
     /* Strings: two saws a voice, each with its own slow vibrato. */
@@ -515,27 +526,29 @@ void Voices::renderChord(uint32_t n, float blockSec)
         vib_[1] = wrap1(vib_[1] + 5.3f * blockSec);
         const float m0 = 1.0f + 0.0025f * sin2pi(vib_[0]), m1 = 1.0f + 0.0025f * sin2pi(vib_[1]);
         for (auto& v : cv_) {
-            const float i0 = v.inc * 0.996f * m0, i1 = v.inc * 1.004f * m1;
-            float p0 = v.sph[0], p1 = v.sph[1];
-            for (uint32_t s = 0; s < h; ++s) {
-                p0 += i0; if (p0 >= 1.0f) p0 -= 1.0f;
-                p1 += i1; if (p1 >= 1.0f) p1 -= 1.0f;
-                const float a = saw(p0, i0), b = saw(p1, i1);
-                TL[s] += a * v.gl + 0.4f * b * v.gr;
-                TR[s] += b * v.gr + 0.4f * a * v.gl;
+            const float al = v.gl, ar = 0.4f * v.gl, bl = 0.4f * v.gr, br = v.gr;
+            {
+                const float i0 = v.inc * 0.996f * m0, per = 1.0f / i0;
+                float p = v.sph[0];
+                for (uint32_t s = 0; s < h; ++s) {
+                    p += i0; if (p >= 1.0f) p -= 1.0f;
+                    const float a = saw(p, i0, per);
+                    TL[s] += a * al;
+                    TR[s] += a * ar;
+                }
+                v.sph[0] = p;
             }
-            v.sph[0] = p0;
-            v.sph[1] = p1;
+            const float i1 = v.inc * 1.004f * m1, per = 1.0f / i1;
+            float p = v.sph[1];
+            for (uint32_t s = 0; s < h; ++s) {
+                p += i1; if (p >= 1.0f) p -= 1.0f;
+                const float b = saw(p, i1, per);
+                TL[s] += b * bl;
+                TR[s] += b * br;
+            }
+            v.sph[1] = p;
         }
-        for (auto& side : strLp_) for (auto& lp : side) lp.setHz(2800.0f, rateH);
-        const float g = gain_[Strings] * 0.05f;
-        for (uint32_t s = 0; s < h; ++s) {
-            const float l = strLp_[0][1].lp(strLp_[0][0].lp(TL[s])) * g;
-            const float r = strLp_[1][1].lp(strLp_[1][0].lp(TR[s])) * g;
-            HL[s] += l;
-            HR[s] += r;
-            HV[s] += 0.6f * (l + r);
-        }
+        through(strLp_, gain_[Strings] * 0.05f, 0.6f);
     }
 
     /* Noise: white noise through resonators on every tone of the chord and
@@ -544,187 +557,282 @@ void Voices::renderChord(uint32_t n, float blockSec)
     if (active(Noise)) {
         noiseLfo_ = wrap1(noiseLfo_ + blockSec / 23.0f);
         const float m = 0.5f + 0.5f * sin2pi(noiseLfo_);
-        const float k = 0.012f + 0.16f * m * m;
-        const bool retune = std::fabs(k - noiseK_) > 1e-4f || moving;
-        noiseK_ = k;
-        if (retune) {
-            for (auto& v : cv_) {
-                for (int o = 0; o < 2; ++o) {
-                    const float hz = midiHz(v.midi + 12.0f * (float)o);
-                    v.res[o].set(hz, 1.0f - 0.5f * k, rateH);
-                    v.resGain[o] = std::sqrt(v.res[o].k * 150.0f / hz) * (o ? 0.5f : 1.0f);
-                }
-            }
-        }
+        tuneNoise(0.012f + 0.16f * m * m);
         const float g = gain_[Noise] * 0.55f;
         for (uint32_t s = 0; s < h; ++s) {
-            const float a = rng_.bi(), b = rng_.bi();
-            float l = 0.0f, r = 0.0f;
-            for (int vi = 0; vi < kChordVoices; ++vi) {
-                ChordVoice& v = cv_[vi];
-                const float x = vi & 1 ? b : a;
-                const float y = v.res[0].band(x) * v.resGain[0] + v.res[1].band(x) * v.resGain[1];
-                l += y * v.gl;
-                r += y * v.gr;
+            TL[s] = rng_.bi();
+            TR[s] = rng_.bi();
+        }
+        for (int vi = 0; vi < kChordVoices; ++vi) {
+            ChordVoice& v = cv_[vi];
+            const float* x = vi & 1 ? TR : TL;
+            Svf &p = v.res[0], &q = v.res[1];
+            const float pa = p.a1, pb = p.a2, pg = p.g, qa = q.a1, qb = q.a2, qg = q.g;
+            const float gl = v.gl * g, gr = v.gr * g, gp = v.resGain[0], gq = v.resGain[1], send = 0.7f * (gl + gr);
+            float p1 = p.ic1, p2 = p.ic2, q1 = q.ic1, q2 = q.ic2;
+            for (uint32_t s = 0; s < h; ++s) {
+                const float in = x[s];
+                const float u = pa * p1 + pb * (in - p2), up = pg * u;
+                p1 = u + u - p1;
+                p2 += up + up;
+                const float w = qa * q1 + qb * (in - q2), wp = qg * w;
+                q1 = w + w - q1;
+                q2 += wp + wp;
+                const float y = u * gp + w * gq;
+                HL[s] += y * gl;
+                HR[s] += y * gr;
+                HV[s] += y * send;
             }
-            l *= g;
-            r *= g;
-            HL[s] += l;
-            HR[s] += r;
-            HV[s] += 0.7f * (l + r);
+            p.ic1 = p1, p.ic2 = p2, q.ic1 = q1, q.ic2 = q2;
         }
     }
 
     /* Sub: the root two octaves down, a sine with a touch of its octave. */
     if (active(Sub)) {
-        const float inc = midiHz(subMidi_) / rateH;
-        const float g = gain_[Sub] * 0.38f;
+        const float inc = midiHzFast(subMidi_) / rateH, g = gain_[Sub] * 0.38f;
+        float ph = subPh_;
         for (uint32_t s = 0; s < h; ++s) {
-            subPh_ += inc;
-            if (subPh_ >= 1.0f) subPh_ -= 1.0f;
-            const float x = (sin2pi(subPh_) + 0.12f * sin2pi(wrap1(2.0f * subPh_))) * g;
+            ph += inc;
+            if (ph >= 1.0f) ph -= 1.0f;
+            const float two = ph + ph;
+            const float x = (sin2pi(ph) + 0.12f * sin2pi(two >= 1.0f ? two - 1.0f : two)) * g;
             HL[s] += x;
             HR[s] += x;
         }
+        subPh_ = ph;
     }
 
     /* Back up to the full rate: each half-rate sample, and the midpoint to
      * the one before it. */
-    float* L = dL_.get();
-    float* R = dR_.get();
-    float* V = rv_.get();
-    for (uint32_t s = 0; s < h; ++s) {
-        const uint32_t o = 2 * s;
-        L[o] += 0.5f * (upL_ + HL[s]);
-        R[o] += 0.5f * (upR_ + HR[s]);
-        V[o] += 0.5f * (upV_ + HV[s]);
-        if (o + 1 < n) {
-            L[o + 1] += HL[s];
-            R[o + 1] += HR[s];
-            V[o + 1] += HV[s];
+    const auto up = [n, h](const float* in, float* out, float& last) {
+        float was = last;
+        for (uint32_t s = 0; s < h; ++s) {
+            const float x = in[s];
+            out[2 * s] += 0.5f * (was + x);
+            if (2 * s + 1 < n) out[2 * s + 1] += x;
+            was = x;
         }
-        upL_ = HL[s];
-        upR_ = HR[s];
-        upV_ = HV[s];
+        last = was;
+    };
+    up(HL, dL_, upL_);
+    up(HR, dR_, upR_);
+    up(HV, rv_, upV_);
+}
+
+/* The resonators' width @p k, and their pitch after the voices': the chord
+ * glides nearly all the time, and a tangent and a root for ten resonators in
+ * every block were a tenth of the layer. One voice a block follows its pitch,
+ * so each does every 7 ms. */
+void Voices::tuneNoise(float k)
+{
+    const float rateH = 0.5f * rate_;
+    const bool wider = std::fabs(k - noiseK_) > 1e-4f, all = noiseK_ < 0.0f;
+    if (wider) noiseK_ = k;
+    noiseTurn_ = (noiseTurn_ + 1) % kChordVoices;
+    for (int i = 0; i < kChordVoices; ++i) {
+        ChordVoice& v = cv_[i];
+        const bool moved = (all || i == noiseTurn_) && v.midi != v.resMidi;
+        if (!moved && !wider) continue;
+        for (int o = 0; o < 2; ++o) {
+            Svf& f = v.res[o];
+            if (moved) {
+                const float hz = midiHzFast(v.midi) * (o ? 2.0f : 1.0f), x = kPi * hz / rateH, xx = x * x;
+                f.g = x * (1.0f + xx * (0.33333333f + xx * (0.13333333f + xx * 0.053968254f)));    // tan x, x < 0.4
+                v.resHz[o] = hz;
+            }
+            f.shape(1.0f - 0.5f * noiseK_);
+            v.resGain[o] = std::sqrt(f.k * 150.0f / v.resHz[o]) * (o ? 0.5f : 1.0f);
+        }
+        if (moved) v.resMidi = v.midi;
     }
 }
 
+/* A loop for each instrument, its state in registers: through the voice every
+ * value was written back and read again for each sample. */
 void Voices::renderMel(uint32_t n)
 {
-    float* L = mL_.get();
-    float* R = mR_.get();
+    float *const L = mL_, *const R = mR_;
     for (auto& m : mel_) {
         if (!m.on) continue;
-        const float lg = gain_[m.layer];
-        for (uint32_t s = 0; s < n; ++s) {
-            float v;
-            switch (m.layer) {
-            case Bells:
-                m.mph = wrap1(m.mph + m.inc * 3.5f);
-                v = sin2pi(wrap1(m.ph + m.idx * sin2pi(m.mph)));
-                m.idx *= m.idxMul;
-                break;
-            case Rhodes:
-                m.mph = wrap1(m.mph + m.inc);
-                v = sin2pi(wrap1(m.ph + m.idx * sin2pi(m.mph))) + m.part * sin2pi(wrap1(14.0f * m.ph));
-                m.idx *= m.idxMul;
-                m.part *= m.partMul;
-                break;
-            case Pluck:
-                m.lpz += m.lpa * (saw(m.ph, m.inc) - m.lpz);
-                v = m.lpz;
-                m.lpa = std::max(m.lpaMin, m.lpa * m.lpaMul);
-                break;
-            default:
-                v = sin2pi(m.ph) + m.part * sin2pi(wrap1(5.4f * m.ph));
-                m.part *= m.partMul;
-                break;
+        const float gl = m.gl * gain_[m.layer], gr = m.gr * gain_[m.layer], inc = m.inc;
+        const float ampMul = m.ampMul, attInc = m.attInc;
+        float ph = m.ph, amp = m.amp, att = m.att;
+        const auto out = [&](uint32_t s, float v) __attribute__((always_inline)) {
+            ph += inc;
+            if (ph >= 1.0f) ph -= 1.0f;
+            if (att < 1.0f) att = std::min(1.0f, att + attInc);
+            v *= amp * att;
+            amp *= ampMul;
+            L[s] += v * gl;
+            R[s] += v * gr;
+        };
+        switch (m.layer) {
+        case Bells: {
+            const float mInc = inc * 3.5f, idxMul = m.idxMul;
+            float mph = m.mph, idx = m.idx;
+            for (uint32_t s = 0; s < n; ++s) {
+                mph = wrap1(mph + mInc);
+                const float v = sin2pi(wrap1(ph + idx * sin2pi(mph)));
+                idx *= idxMul;
+                out(s, v);
             }
-            m.ph = wrap1(m.ph + m.inc);
-            if (m.att < 1.0f) m.att = std::min(1.0f, m.att + m.attInc);
-            v *= m.amp * m.att * lg;
-            m.amp *= m.ampMul;
-            L[s] += v * m.gl;
-            R[s] += v * m.gr;
+            m.mph = mph;
+            m.idx = idx;
+            break;
         }
-        if (m.amp < kSilent) m.on = false;
+        case Rhodes: {
+            const float idxMul = m.idxMul, partMul = m.partMul;
+            float mph = m.mph, idx = m.idx, part = m.part;
+            for (uint32_t s = 0; s < n; ++s) {
+                mph += inc;
+                if (mph >= 1.0f) mph -= 1.0f;
+                float v = sin2pi(wrap1(ph + idx * sin2pi(mph)));
+                if (part > kGone) v += part * sin2pi(wrap1(14.0f * ph));
+                idx *= idxMul;
+                part *= partMul;
+                out(s, v);
+            }
+            m.mph = mph;
+            m.idx = idx;
+            m.part = part;
+            break;
+        }
+        case Pluck: {
+            const float per = 1.0f / inc, lpaMul = m.lpaMul, lpaMin = m.lpaMin;
+            float z = m.lpz, a = m.lpa;
+            for (uint32_t s = 0; s < n; ++s) {
+                z += a * (saw(ph, inc, per) - z);
+                a = std::max(lpaMin, a * lpaMul);
+                out(s, z);
+            }
+            m.lpz = z;
+            m.lpa = a;
+            break;
+        }
+        default: {
+            const float partMul = m.partMul;
+            float part = m.part;
+            for (uint32_t s = 0; s < n; ++s) {
+                float v = sin2pi(ph);
+                if (part > kGone) v += part * sin2pi(wrap1(5.4f * ph));
+                part *= partMul;
+                out(s, v);
+            }
+            m.part = part;
+            break;
+        }
+        }
+        m.ph = ph;
+        m.att = att;
+        m.amp = amp;
+        if (amp < kSilent) m.on = false;
     }
 }
 
 void Voices::renderHits(uint32_t n)
 {
-    float* L = dL_.get();
-    float* R = dR_.get();
-    float* V = rv_.get();
+    float *const L = dL_, *const R = dR_, *const V = rv_;
     for (auto& h : hit_) {
         if (!h.on) continue;
-        const float lg = gain_[h.layer];
-        const float send = h.kind == Hit::Kick || h.kind == Hit::Heart ? 0.1f : h.kind == Hit::Drop ? 0.6f : 0.3f;
-        for (uint32_t s = 0; s < n; ++s) {
-            float v;
-            switch (h.kind) {
-            case Hit::Kick:
-            case Hit::Heart:
-            case Hit::Drop:
-                h.ph = wrap1(h.ph + h.inc);
-                h.inc = h.incEnd + (h.inc - h.incEnd) * h.incMul;
-                v = sin2pi(h.ph);
-                break;
-            case Hit::Shaker: {
-                const float x = rng_.bi();
-                v = x - h.hp.lp(x);
-                break;
-            }
-            default:
-                v = h.bp.band(s == 0 && h.ph == 0.0f ? 1.0f : 0.0f);
-                h.ph = 1.0f;
-                break;
-            }
-            if (h.att < 1.0f) h.att = std::min(1.0f, h.att + h.attInc);
-            v *= h.amp * h.att * lg;
-            h.amp *= h.ampMul;
-            L[s] += v * h.gl;
-            R[s] += v * h.gr;
+        const float lg = gain_[h.layer], gl = h.gl * lg, gr = h.gr * lg;
+        const float send = lg * (h.kind == Hit::Kick || h.kind == Hit::Heart ? 0.1f : h.kind == Hit::Drop ? 0.6f : 0.3f);
+        const float ampMul = h.ampMul, attInc = h.attInc;
+        float amp = h.amp, att = h.att;
+        const auto out = [&](uint32_t s, float v) __attribute__((always_inline)) {
+            if (att < 1.0f) att = std::min(1.0f, att + attInc);
+            v *= amp * att;
+            amp *= ampMul;
+            L[s] += v * gl;
+            R[s] += v * gr;
             V[s] += v * send;
+        };
+        switch (h.kind) {
+        case Hit::Kick:
+        case Hit::Heart:
+        case Hit::Drop: {
+            const float end = h.incEnd, mul = h.incMul;
+            float ph = h.ph, inc = h.inc;
+            for (uint32_t s = 0; s < n; ++s) {
+                ph += inc;
+                if (ph >= 1.0f) ph -= 1.0f;
+                inc = end + (inc - end) * mul;
+                out(s, sin2pi(ph));
+            }
+            h.ph = ph;
+            h.inc = inc;
+            break;
         }
-        if (h.amp < kSilent) h.on = false;
+        case Hit::Shaker: {
+            const float a = h.hp.a;
+            float z = h.hp.z;
+            Rng rng = rng_;
+            for (uint32_t s = 0; s < n; ++s) {
+                const float x = rng.bi();
+                z += a * (x - z);
+                out(s, x - z);
+            }
+            rng_ = rng;
+            h.hp.z = z;
+            break;
+        }
+        default: {
+            Svf f = h.bp;
+            for (uint32_t s = 0; s < n; ++s) {
+                out(s, f.band(s == 0 && h.ph == 0.0f ? 1.0f : 0.0f));
+                h.ph = 1.0f;
+            }
+            h.bp = f;
+            break;
+        }
+        }
+        h.amp = amp;
+        h.att = att;
+        if (amp < kSilent) h.on = false;
     }
 }
 
 void Voices::renderTextures(uint32_t n)
 {
-    float* L = dL_.get();
-    float* R = dR_.get();
-    float* V = rv_.get();
+    float *const L = dL_, *const R = dR_, *const V = rv_;
     const float blockSec = (float)n / rate_;
     const float drift = e_.drift_.load(std::memory_order_relaxed);
 
     if (active(Vinyl)) {
         const float g = gain_[Vinyl];
         const float p = 14.0f / rate_;
+        Rng rng = rng_;
+        OnePole hissLp = vinylHiss_, crackle = vinylCrackle_;
+        float cl = crackleL_, cr = crackleR_;
         for (uint32_t s = 0; s < n; ++s) {
-            const float hiss = 0.012f * vinylHiss_.lp(rng_.bi());
+            const float hiss = 0.012f * hissLp.lp(rng.bi());
             float imp = 0.0f;
-            if (rng_.unit() < p) {
-                const float u = rng_.unit();
-                imp = 0.5f * u * u * u * (rng_.next() & 1 ? 1.0f : -1.0f);
-                panGains(0.5f + 0.4f * rng_.bi(), crackleL_, crackleR_);
+            if (rng.unit() < p) {
+                const float u = rng.unit();
+                imp = 0.5f * u * u * u * (rng.next() & 1 ? 1.0f : -1.0f);
+                panGains(0.5f + 0.4f * rng.bi(), cl, cr);
             }
-            const float c = imp - vinylCrackle_.lp(imp);
-            L[s] += g * (hiss + c * crackleL_);
-            R[s] += g * (hiss + c * crackleR_);
+            const float c = imp - crackle.lp(imp);
+            L[s] += g * (hiss + c * cl);
+            R[s] += g * (hiss + c * cr);
         }
+        rng_ = rng;
+        vinylHiss_ = hissLp, vinylCrackle_ = crackle;
+        crackleL_ = cl, crackleR_ = cr;
     }
     if (active(Rain)) {
         const float g = gain_[Rain] * 0.09f;
+        Rng rng = rng_;
+        OnePole hi0 = rainHi_[0], lo0 = rainLo_[0], hi1 = rainHi_[1], lo1 = rainLo_[1];
         for (uint32_t s = 0; s < n; ++s) {
-            const float a = rng_.bi(), b = rng_.bi();
-            const float l = rainHi_[0].lp(a) - rainLo_[0].lp(a);
-            const float r = rainHi_[1].lp(b) - rainLo_[1].lp(b);
-            L[s] += g * l;
-            R[s] += g * r;
-            V[s] += 0.3f * g * (l + r);
+            const float a = rng.bi(), b = rng.bi();
+            const float l = g * (hi0.lp(a) - lo0.lp(a));
+            const float r = g * (hi1.lp(b) - lo1.lp(b));
+            L[s] += l;
+            R[s] += r;
+            V[s] += 0.3f * (l + r);
         }
+        rng_ = rng;
+        rainHi_[0] = hi0, rainLo_[0] = lo0, rainHi_[1] = hi1, rainLo_[1] = lo1;
         if (!e_.freeze_.load(std::memory_order_relaxed) && rng_.unit() < 9.0f * blockSec) {
             spawnHit(Hit::Drop, Rain, 0.5f + 0.5f * rng_.unit());
         }
@@ -736,43 +844,51 @@ void Voices::renderTextures(uint32_t n)
             const float sw = 0.5f + 0.5f * sin2pi(wrap1(seaPh_ + 0.37f * (float)c));
             const float sw2 = sw * sw;
             seaLp_[c][0].setHz(180.0f + 1400.0f * sw2, rate_);
-            seaLp_[c][1].setHz(180.0f + 1400.0f * sw2, rate_);
+            seaLp_[c][1].a = seaLp_[c][0].a;
             amp[c] = gain_[Sea] * (0.04f + 0.28f * sw2);
         }
+        Rng rng = rng_;
+        OnePole l0 = seaLp_[0][0], l1 = seaLp_[0][1], r0 = seaLp_[1][0], r1 = seaLp_[1][1];
+        const float al = amp[0], ar = amp[1];
         for (uint32_t s = 0; s < n; ++s) {
-            const float l = seaLp_[0][1].lp(seaLp_[0][0].lp(rng_.bi())) * amp[0];
-            const float r = seaLp_[1][1].lp(seaLp_[1][0].lp(rng_.bi())) * amp[1];
+            const float l = l1.lp(l0.lp(rng.bi())) * al;
+            const float r = r1.lp(r0.lp(rng.bi())) * ar;
             L[s] += l;
             R[s] += r;
             V[s] += 0.35f * (l + r);
         }
+        rng_ = rng;
+        seaLp_[0][0] = l0, seaLp_[0][1] = l1, seaLp_[1][0] = r0, seaLp_[1][1] = r1;
     }
 }
 
 void Voices::renderGrains(float gain, uint32_t n)
 {
-    float* L = dL_.get();
-    float* R = dR_.get();
-    float* V = rv_.get();
+    float *const L = dL_, *const R = dR_, *const V = rv_;
     const float g = 0.35f * seedGain_ * gain;
     const float last = (float)(seedLen_ - 1);
     for (auto& gr : grain_) {
         if (!gr.on) continue;
-        const float invLen = 1.0f / (float)gr.len;
-        for (uint32_t s = 0; s < n && gr.t < gr.len; ++s, ++gr.t) {
-            float p = gr.pos;
+        const float step = 0.5f / (float)gr.len, rate = gr.rate, gl = gr.gl * g, gR = gr.gr * g, send = 0.7f * g;
+        const float* seed = seed_.get();
+        const uint32_t len = seedLen_, m = std::min(n, gr.len - gr.t);
+        float pos = gr.pos, w0 = (float)gr.t;
+        for (uint32_t s = 0; s < m; ++s, w0 += 1.0f) {
+            float p = pos;
             if (p < 0.0f) p += last;
             if (p >= last) p -= last;
-            gr.pos = p + gr.rate;
+            pos = p + rate;
             const uint32_t i = (uint32_t)p;
-            const float f = p - (float)i;
-            const float x = seed_[i] + f * (seed_[i + 1 < seedLen_ ? i + 1 : 0] - seed_[i]);
-            const float w = sin2pi(0.5f * (float)gr.t * invLen);
-            const float v = x * w * w * g;
-            L[s] += v * gr.gl;
-            R[s] += v * gr.gr;
-            V[s] += 0.7f * v;
+            const float f = p - (float)i, a = seed[i];
+            const float x = a + f * (seed[i + 1 < len ? i + 1 : 0] - a);
+            const float w = sin2pi(w0 * step);
+            const float v = x * w * w;
+            L[s] += v * gl;
+            R[s] += v * gR;
+            V[s] += v * send;
         }
+        gr.pos = pos;
+        gr.t += m;
         if (gr.t >= gr.len) gr.on = false;
     }
 }
@@ -847,11 +963,11 @@ void Voices::process(const float* in, float* out, uint32_t n)
         if (active(Seed) && !capture_ && rng_.unit() < 7.0f * blockSec) spawnGrain();
     }
 
-    std::memset(dL_.get(), 0, n * sizeof(float));
-    std::memset(dR_.get(), 0, n * sizeof(float));
-    std::memset(mL_.get(), 0, n * sizeof(float));
-    std::memset(mR_.get(), 0, n * sizeof(float));
-    std::memset(rv_.get(), 0, n * sizeof(float));
+    std::memset(dL_, 0, n * sizeof(float));
+    std::memset(dR_, 0, n * sizeof(float));
+    std::memset(mL_, 0, n * sizeof(float));
+    std::memset(mR_, 0, n * sizeof(float));
+    std::memset(rv_, 0, n * sizeof(float));
 
     /* The chord morphs every ~14 s at DRIFT 1x, gliding most of the way. */
     if (!freeze && e_.morph_.load(std::memory_order_relaxed)) {
@@ -910,57 +1026,92 @@ void Voices::process(const float* in, float* out, uint32_t n)
         return;
     }
 
-    float* L = dL_.get();
-    float* R = dR_.get();
-    float* ML = mL_.get();
-    float* MR = mR_.get();
-    float* V = rv_.get();
-    float peak = 0.0f;
+    float *const L = dL_, *const R = dR_, *const V = rv_, *const ML = mL_, *const MR = mR_;
+    const float kn = k / (float)n;
+
+    /* The melodies' ping-pong, one side feeding the other. */
+    {
+        float t = dlyTime_, z0 = dlyFb_[0].z, z1 = dlyFb_[1].z;
+        const float a = dlyFb_[0].a;
+        for (uint32_t s = 0; s < n; ++s) {
+            t += (wantTime - t) * 0.0005f;
+            const float dl = dly_[0].at(t), dr = dly_[1].at(t), ml = ML[s], mr = MR[s];
+            z1 += a * (dr - z1);
+            z0 += a * (dl - z0);
+            dly_[0].write(0.5f * (ml + mr) + 0.42f * z1);
+            dly_[1].write(0.42f * z0);
+            ML[s] = ml + 0.28f * dl;
+            MR[s] = mr + 0.28f * dr;
+        }
+        dlyTime_ = t;
+        dlyFb_[0].z = z0;
+        dlyFb_[1].z = z1;
+    }
+
+    /* The reverb: its input into V, its output into wL / wR, the sum into L and R. */
+    {
+        float in = revIn_;
+        for (uint32_t s = 0; s < n; ++s) {
+            in += (wantIn - in) * kn;
+            V[s] = (V[s] + 0.8f * (ML[s] + MR[s])) * in * 0.5f;
+        }
+        revIn_ = in;
+    }
+    rev_.process(V, wL_, wR_, n);
+    {
+        float wet = revWet_, dry = revDry_;
+        for (uint32_t s = 0; s < n; ++s) {
+            wet += (wantWet - wet) * kn;
+            dry += (wantDry - dry) * kn;
+            L[s] = (L[s] + ML[s]) * dry + wL_[s] * wet;
+            R[s] = (R[s] + MR[s]) * dry + wR_[s] * wet;
+        }
+        revWet_ = wet;
+        revDry_ = dry;
+    }
+
+    /* The tone, a side at a time. */
+    for (int c = 0; c < 2; ++c) {
+        float* x = c ? R : L;
+        Svf& f = tone_[c];
+        const float a1 = f.a1, a2 = f.a2, g = f.g;
+        float i1 = f.ic1, i2 = f.ic2;
+        for (uint32_t s = 0; s < n; ++s) {
+            const float v1 = a1 * i1 + a2 * (x[s] - i2), up = g * v1, v2 = i2 + up;
+            i1 = v1 + v1 - i1;
+            i2 = v2 + up;
+            x[s] = v2;
+        }
+        f.ic1 = i1;
+        f.ic2 = i2;
+    }
+
+    float peak = 0.0f, master = master_;
+    uint32_t left = masterLeft_;
+    for (uint32_t s = 0; s < n; ++s) {
+        if (left) master = --left ? master + masterStep_ : masterTarget_;
+        vol += gStep;
+        const float g = master * vol, l = softClip(L[s] * g), r = softClip(R[s] * g);
+        out[2 * s] = l;
+        out[2 * s + 1] = r;
+        peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
+    }
+    master_ = master;
+    masterLeft_ = left;
+
     const bool rec = e_.rec_.load(std::memory_order_relaxed);
     int16_t* ring = e_.recRing_.get();
     uint32_t rw = e_.recW_.load(std::memory_order_relaxed);
     const uint32_t rr = e_.recR_.load(std::memory_order_acquire);
     uint32_t dropped = 0;
-
-    for (uint32_t s = 0; s < n; ++s) {
-        revIn_ += (wantIn - revIn_) * (k / (float)n);
-        revWet_ += (wantWet - revWet_) * (k / (float)n);
-        revDry_ += (wantDry - revDry_) * (k / (float)n);
-        dlyTime_ += (wantTime - dlyTime_) * 0.0005f;
-
-        const float dl = dly_[0].read(dlyTime_), dr = dly_[1].read(dlyTime_);
-        dly_[0].write(0.5f * (ML[s] + MR[s]) + 0.42f * dlyFb_[1].lp(dr));
-        dly_[1].write(0.42f * dlyFb_[0].lp(dl));
-        const float ml = ML[s] + 0.28f * dl, mr = MR[s] + 0.28f * dr;
-        float l = L[s] + ml, r = R[s] + mr;
-        V[s] += 0.8f * (ml + mr);
-
-        float wl, wr;
-        rev_.tick(V[s] * revIn_ * 0.5f, wl, wr);
-        l = l * revDry_ + wl * revWet_;
-        r = r * revDry_ + wr * revWet_;
-
-        l = tone_[0].low(l);
-        r = tone_[1].low(r);
-        if (masterLeft_) {
-            master_ = --masterLeft_ ? master_ + masterStep_ : masterTarget_;
-        }
-        vol += gStep;
-        l = softClip(l * master_ * vol);
-        r = softClip(r * master_ * vol);
-        out[2 * s] = l;
-        out[2 * s + 1] = r;
-        peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
-
-        if (rec && ring) {
-            if (rw - rr < DriftEngine::kRecFrames) {
-                const uint32_t i = (rw & (DriftEngine::kRecFrames - 1)) * 2;
-                ring[i] = (int16_t)(l * 32767.0f);
-                ring[i + 1] = (int16_t)(r * 32767.0f);
-                ++rw;
-            } else {
-                ++dropped;
-            }
+    for (uint32_t s = 0; rec && ring && s < n; ++s) {
+        if (rw - rr < DriftEngine::kRecFrames) {
+            const uint32_t i = (rw & (DriftEngine::kRecFrames - 1)) * 2;
+            ring[i] = (int16_t)(out[2 * s] * 32767.0f);
+            ring[i + 1] = (int16_t)(out[2 * s + 1] * 32767.0f);
+            ++rw;
+        } else {
+            ++dropped;
         }
     }
     if (rec) e_.recW_.store(rw, std::memory_order_release);
@@ -969,6 +1120,12 @@ void Voices::process(const float* in, float* out, uint32_t n)
 }
 
 // ── DriftEngine ────────────────────────────────────────────────────────────
+
+void VoicesGone::operator()(Voices* v) const
+{
+    v->~Voices();
+    freeFast(reinterpret_cast<float*>(v));
+}
 
 DriftEngine::DriftEngine()
 {
@@ -1037,12 +1194,20 @@ void DriftEngine::onPrepare(uint32_t maxFrames, uint32_t sampleRate)
     if (ready_ && sampleRate == rate_) return;
     ready_ = false;
     rate_ = sampleRate;
-    std::unique_ptr<Voices> v(new (std::nothrow) Voices(*this));
+    std::unique_ptr<Voices, VoicesGone> v;
+    if (float* m = allocFast((sizeof(Voices) + sizeof(float) - 1) / sizeof(float))) v.reset(new (m) Voices(*this));
     (void)maxFrames;
     if (!v || !v->init(sampleRate)) return;
     if (!recRing_) recRing_.reset(new (std::nothrow) int16_t[kRecFrames * 2]);
     v_ = std::move(v);
     ready_ = true;
+}
+
+void DriftEngine::unload()
+{
+    ready_ = false;
+    v_.reset();
+    recRing_.reset();
 }
 
 void DriftEngine::process(const float* in, float* out, uint32_t frames)

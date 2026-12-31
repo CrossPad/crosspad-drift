@@ -10,6 +10,8 @@
 // writes to the card from a thread of its own (DriftRec), never the LVGL
 // thread.
 
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -355,7 +357,17 @@ void onEncoder(lv_event_t* e)
     if (k != LV_KEY_ENTER) cp_drift_encoder(k == LV_KEY_RIGHT ? 1 : -1);
 }
 
-bool onPowerBack(void*) { return cp_drift_back(); }
+/* The scene list closes; past it there is something to go back to only in a
+ * kit with a home screen. */
+bool onPowerBack(void*)
+{
+#ifdef DRIFT_SHARES_KIT
+    return cp_drift_back();
+#else
+    cp_drift_back();
+    return true;
+#endif
+}
 
 lv_obj_t* lv_CreateDrift(lv_obj_t* parent, App* app)
 {
@@ -424,6 +436,12 @@ void lv_DestroyDrift(lv_obj_t* root)
         b->setSend(crosspad::FxSource::Mic, 0.0f);
         b->detach();
     }
+#ifdef DRIFT_SHARES_KIT
+    /* The render may still be inside its last block; a few later it is not, and
+     * the memory goes before the next app asks for its own. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    s_engine.unload();
+#endif
     s_seedListening = false;
     crosspad_gui::ui_back_remove(s_backToken);
     s_backToken = 0;
