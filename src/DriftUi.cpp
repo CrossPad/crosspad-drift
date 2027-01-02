@@ -936,7 +936,7 @@ lv_obj_t* cp_drift_create(lv_obj_t* parent)
     lv_obj_set_style_bg_opa(U.exit, 0, 0);
     lv_obj_set_style_bg_opa(U.exit, 40, LV_STATE_PRESSED);
     lv_obj_t* el = label(U.exit, &lv_font_montserrat_10, 0xE8EAED, 1);
-    lv_label_set_text(el, "MAIN FW " LV_SYMBOL_RIGHT);
+    lv_label_set_text(el, "LEAVE " LV_SYMBOL_RIGHT);
     lv_obj_center(el);
     lv_obj_add_event_cb(U.exit, exit_ev, LV_EVENT_CLICKED, nullptr);
     for (int i = 0; i < kScenes; i++) {
